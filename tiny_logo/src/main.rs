@@ -66,7 +66,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (compiled, entry) = compile_program(input.to_string_lossy(), &source, &program)?;
 
     if disasm_only {
-        print!("{}", disassemble(&compiled.program));
+        print!("{}", disassemble(compiled.verified.program()));
         return Ok(());
     }
 

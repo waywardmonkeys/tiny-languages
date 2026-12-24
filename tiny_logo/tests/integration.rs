@@ -82,7 +82,12 @@ fn examples_compile_bind_source_maps_and_render_png_and_svg() {
     ] {
         let prog = parse_program(src).unwrap();
         let (compiled, _) = compile_program(name, src, &prog).unwrap();
-        assert!(compiled.source_map.bind(&compiled.program).is_ok());
+        assert!(
+            compiled
+                .source_map
+                .bind(compiled.verified.program())
+                .is_ok()
+        );
 
         let (_, state) = run_source_captured(src).unwrap();
         assert!(
@@ -125,7 +130,12 @@ fn polyspi_example_runs_and_renders() {
     let src = include_str!("../examples/polyspi.logo");
     let prog = parse_program(src).unwrap();
     let (compiled, _) = compile_program("polyspi.logo", src, &prog).unwrap();
-    assert!(compiled.source_map.bind(&compiled.program).is_ok());
+    assert!(
+        compiled
+            .source_map
+            .bind(compiled.verified.program())
+            .is_ok()
+    );
     let (_, state) = run_source_captured(src).unwrap();
     assert!(state.segments.len() > 200);
 }

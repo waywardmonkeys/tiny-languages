@@ -30,7 +30,7 @@ fn scheme_apply_has_one_indirect_tail_call_for_any_number_of_lambdas() {
         let apply = compiled
             .verified
             .functions()
-            .find(|f| compiled.program.function_name(f.id()) == Some("scheme_apply"))
+            .find(|f| compiled.verified.program().function_name(f.id()) == Some("scheme_apply"))
             .unwrap();
         assert_eq!(
             apply
@@ -103,7 +103,12 @@ fn sicp_demo_runs_and_source_map_binds() {
     let src = include_str!("../examples/sicp_demo.scm");
     let datums = parse_program(src).unwrap();
     let (compiled, _) = compile_program("sicp_demo.scm", src, &datums).unwrap();
-    assert!(compiled.source_map.bind(&compiled.program).is_ok());
+    assert!(
+        compiled
+            .source_map
+            .bind(compiled.verified.program())
+            .is_ok()
+    );
 
     let (out, _) = run_source_captured(src).unwrap();
     assert_eq!(

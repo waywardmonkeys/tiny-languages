@@ -536,7 +536,7 @@ pub fn run_compiled_traced<R: BufRead + 'static, W: Write + 'static>(
     sink: Option<&mut dyn execution_tape::trace::TraceSink>,
 ) -> Result<Vm<execution_tape::host_binding::BoundHost<BasicHostState<R, W>>>, TrapInfo> {
     let funcs = build_host_functions::<R, W>();
-    let verified = Arc::new(compiled.verified.clone());
+    let verified = Arc::clone(&compiled.verified);
     let bindings = funcs
         .bind(&verified)
         .expect("Tiny BASIC host signatures match");

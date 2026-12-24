@@ -17,7 +17,7 @@
 use crate::ast::{ForthProgram, Node, NodeKind, TopItem};
 use execution_tape::asm::{Asm, FunctionSig, Label, ProgramBuilder, Reg};
 use execution_tape::host::HostSig;
-use execution_tape::program::{HostSigId, Pc, Program, ValueType};
+use execution_tape::program::{HostSigId, Pc, ValueType};
 use execution_tape::source::{SourceDocument, SourceId, SourceLimits, SourceMap, SourceMapping};
 use execution_tape::trace::CodeLocation;
 use execution_tape::value::FuncId;
@@ -132,8 +132,7 @@ impl std::error::Error for CompileError {}
 
 /// A compiled and statically verified Forth tape + its exact source map.
 pub struct CompiledForth {
-    pub program: Program,
-    pub verified: VerifiedProgram,
+    pub verified: std::sync::Arc<VerifiedProgram>,
     pub source_map: SourceMap,
 }
 
@@ -1535,7 +1534,7 @@ pub fn compile_program(
     let verified = builder
         .build_verified()
         .expect("compiler emits valid execution_tape bytecode");
-    let program_out = verified.program().clone();
+    let verified = std::sync::Arc::new(verified);
     let mappings = all_mappings
         .into_iter()
         .map(|(func, pc, range)| SourceMapping {
@@ -1545,7 +1544,7 @@ pub fn compile_program(
         })
         .collect();
     let source_map = SourceMap::new(
-        &program_out,
+        verified.program(),
         vec![SourceDocument { name, text: source }],
         mappings,
         SourceLimits::default(),
@@ -1554,7 +1553,6 @@ pub fn compile_program(
 
     Ok((
         CompiledForth {
-            program: program_out,
             verified,
             source_map,
         },

@@ -150,7 +150,12 @@ fn abort_traps_and_source_map_binds() {
     let src = include_str!("../examples/fibonacci.fs");
     let parsed = parse_program(src).unwrap();
     let (compiled, _) = compile_program("fibonacci.fs", src, &parsed).unwrap();
-    assert!(compiled.source_map.bind(&compiled.program).is_ok());
+    assert!(
+        compiled
+            .source_map
+            .bind(compiled.verified.program())
+            .is_ok()
+    );
 
     let (out, stack) = run_source_captured(src, []).unwrap();
     assert_eq!(

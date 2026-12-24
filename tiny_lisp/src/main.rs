@@ -38,7 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let exprs = parse_program(&source)?;
         let (compiled, entry) = compile_program(path.to_string_lossy(), &source, &exprs)?;
         if disasm_only {
-            print!("{}", disassemble(&compiled.program));
+            print!("{}", disassemble(compiled.verified.program()));
             return Ok(());
         }
         let state = LispHostState::new(io::stdout());

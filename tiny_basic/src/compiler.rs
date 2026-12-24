@@ -21,7 +21,7 @@ use crate::ast::{
 };
 use execution_tape::asm::{Asm, FunctionSig, Label, ProgramBuilder, Reg};
 use execution_tape::host::HostSig;
-use execution_tape::program::{HostSigId, Pc, Program, ValueType};
+use execution_tape::program::{HostSigId, Pc, ValueType};
 use execution_tape::source::{SourceDocument, SourceId, SourceLimits, SourceMap, SourceMapping};
 use execution_tape::trace::CodeLocation;
 use execution_tape::verifier::VerifiedProgram;
@@ -79,8 +79,7 @@ impl std::error::Error for CompileError {}
 
 /// A compiled and statically verified Tiny BASIC tape + its exact source map.
 pub struct CompiledBasic {
-    pub program: Program,
-    pub verified: VerifiedProgram,
+    pub verified: std::sync::Arc<VerifiedProgram>,
     pub source_map: SourceMap,
 }
 
@@ -909,7 +908,7 @@ impl Compiler {
             .builder
             .build_verified()
             .expect("compiler emits valid execution_tape bytecode");
-        let program = verified.program().clone();
+        let verified = std::sync::Arc::new(verified);
         let mappings = self
             .ranges
             .into_iter()
@@ -920,14 +919,13 @@ impl Compiler {
             })
             .collect();
         let source_map = SourceMap::new(
-            &program,
+            verified.program(),
             vec![SourceDocument { name, text: source }],
             mappings,
             SourceLimits::default(),
         )
         .expect("compiler emits valid SourceMap spans");
         Ok(CompiledBasic {
-            program,
             verified,
             source_map,
         })

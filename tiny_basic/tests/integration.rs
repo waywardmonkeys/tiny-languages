@@ -181,7 +181,12 @@ fn fibonacci_example_runs_and_has_source_map() {
     let src = include_str!("../examples/fibonacci.bas");
     let parsed = parse_program(src).unwrap();
     let compiled = compile_program("fibonacci.bas", src, &parsed).unwrap();
-    assert!(compiled.source_map.bind(&compiled.program).is_ok());
+    assert!(
+        compiled
+            .source_map
+            .bind(compiled.verified.program())
+            .is_ok()
+    );
     let out = run_source_captured(src, []).unwrap();
     assert!(out.contains("FIBONACCI SEQUENCE"));
     assert!(out.contains("89"));
@@ -299,7 +304,12 @@ fn real_patb_test_suite_passes() {
     let src = include_str!("../examples/patb/PATB-test.txt");
     let parsed = parse_program(src).unwrap();
     let compiled = compile_program("PATB-test.txt", src, &parsed).unwrap();
-    assert!(compiled.source_map.bind(&compiled.program).is_ok());
+    assert!(
+        compiled
+            .source_map
+            .bind(compiled.verified.program())
+            .is_ok()
+    );
 
     let out = run_source_captured(src, [1, 2, 3]).unwrap();
     assert!(out.contains("GOSUB & RETURN WORKED."), "output was:\n{out}");
@@ -316,7 +326,12 @@ fn real_patb_games_compile_and_run_scripted_sessions() {
     let rev_src = include_str!("../examples/patb/REVERSE.BAS");
     let rev_parsed = parse_program(rev_src).unwrap();
     let rev_compiled = compile_program("REVERSE.BAS", rev_src, &rev_parsed).unwrap();
-    assert!(rev_compiled.source_map.bind(&rev_compiled.program).is_ok());
+    assert!(
+        rev_compiled
+            .source_map
+            .bind(rev_compiled.verified.program())
+            .is_ok()
+    );
     let rev_out = run_source_captured(rev_src, [0, 0, 0]).unwrap();
     assert!(rev_out.contains("REVERSE -- A GAME OF SKILL"));
     assert!(rev_out.contains("O.K. HOPE YOU HAD FUN!!"));
@@ -325,7 +340,12 @@ fn real_patb_games_compile_and_run_scripted_sessions() {
     let bat_src = include_str!("../examples/patb/BATNUM.BAS");
     let bat_parsed = parse_program(bat_src).unwrap();
     let bat_compiled = compile_program("BATNUM.BAS", bat_src, &bat_parsed).unwrap();
-    assert!(bat_compiled.source_map.bind(&bat_compiled.program).is_ok());
+    assert!(
+        bat_compiled
+            .source_map
+            .bind(bat_compiled.verified.program())
+            .is_ok()
+    );
     let bat_out = run_source_captured(bat_src, [-1]).unwrap();
     assert!(bat_out.contains("BATTLE OF NUMBERS"));
 
@@ -333,7 +353,12 @@ fn real_patb_games_compile_and_run_scripted_sessions() {
     let ttt_src = include_str!("../examples/patb/TICTAC.BAS");
     let ttt_parsed = parse_program(ttt_src).unwrap();
     let ttt_compiled = compile_program("TICTAC.BAS", ttt_src, &ttt_parsed).unwrap();
-    assert!(ttt_compiled.source_map.bind(&ttt_compiled.program).is_ok());
+    assert!(
+        ttt_compiled
+            .source_map
+            .bind(ttt_compiled.verified.program())
+            .is_ok()
+    );
     let ttt_out = run_source_captured(ttt_src, [1, 5, 0]).unwrap();
     assert!(ttt_out.contains("TIC-TAC-TOE"));
     assert!(ttt_out.contains("THE COMPUTER MOVES TO..."));

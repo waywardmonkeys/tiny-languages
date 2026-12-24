@@ -40,7 +40,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let parsed = parse_program(&source)?;
         let compiled = compile_program(path.to_string_lossy(), &source, &parsed)?;
         if disasm_only {
-            print!("{}", disassemble(&compiled.program));
+            print!("{}", disassemble(compiled.verified.program()));
             return Ok(());
         }
         let stdin = io::stdin();
@@ -127,7 +127,7 @@ fn run_repl() -> Result<(), Box<dyn std::error::Error>> {
                     .map_err(|e| e.to_string())
                     .and_then(|p| compile_program("repl.bas", &src, &p).map_err(|e| e.to_string()))
                 {
-                    Ok(compiled) => print!("{}", disassemble(&compiled.program)),
+                    Ok(compiled) => print!("{}", disassemble(compiled.verified.program())),
                     Err(e) => println!("?ERROR: {e}"),
                 }
             }

@@ -1440,7 +1440,7 @@ pub fn run_compiled_traced<R: Read + 'static, W: Write + 'static>(
     sink: Option<&mut dyn execution_tape::trace::TraceSink>,
 ) -> Result<Vm<execution_tape::host_binding::BoundHost<ForthHostState<R, W>>>, TrapInfo> {
     let funcs = build_host_functions::<R, W>();
-    let verified = Arc::new(compiled.verified.clone());
+    let verified = Arc::clone(&compiled.verified);
     let bindings = funcs.bind(&verified).expect("Forth host signatures match");
     let mut vm = Vm::new(bindings.with_state(state), limits);
     let unit = vm.install(verified).expect("install verified Forth unit");

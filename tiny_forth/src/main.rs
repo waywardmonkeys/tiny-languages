@@ -38,7 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let parsed = parse_program(&source)?;
         let (compiled, entry) = compile_program(path.to_string_lossy(), &source, &parsed)?;
         if disasm_only {
-            print!("{}", disassemble(&compiled.program));
+            print!("{}", disassemble(compiled.verified.program()));
             return Ok(());
         }
         let stdin = io::stdin();
@@ -86,7 +86,7 @@ fn run_repl() -> Result<(), Box<dyn std::error::Error>> {
                 .and_then(|p| {
                     compile_program("repl.fs", &session_defs, &p).map_err(|e| e.to_string())
                 }) {
-                Ok((compiled, _)) => print!("{}", disassemble(&compiled.program)),
+                Ok((compiled, _)) => print!("{}", disassemble(compiled.verified.program())),
                 Err(e) => unreachable!("REPL session_defs are validated on entry: {e}"),
             }
             continue;

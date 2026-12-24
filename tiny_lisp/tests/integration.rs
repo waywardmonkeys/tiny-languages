@@ -54,7 +54,12 @@ fn mccarthy_1960_metacircular_eval_and_source_map() {
     let src = include_str!("../examples/metacircular.lisp");
     let exprs = parse_program(src).unwrap();
     let (compiled, _) = compile_program("metacircular.lisp", src, &exprs).unwrap();
-    assert!(compiled.source_map.bind(&compiled.program).is_ok());
+    assert!(
+        compiled
+            .source_map
+            .bind(compiled.verified.program())
+            .is_ok()
+    );
 
     let (out, last) = run_source_captured(src).unwrap();
     assert_eq!(out, "(A M (A M C) D)\n");
@@ -68,7 +73,12 @@ fn lisp15_1962_wang_propositional_theorem_prover() {
     let src = include_str!("../examples/wang_prover.lisp");
     let exprs = parse_program(src).unwrap();
     let (compiled, _) = compile_program("wang_prover.lisp", src, &exprs).unwrap();
-    assert!(compiled.source_map.bind(&compiled.program).is_ok());
+    assert!(
+        compiled
+            .source_map
+            .bind(compiled.verified.program())
+            .is_ok()
+    );
 
     let (out, last) = run_source_captured(src).unwrap();
     assert_eq!(out, "T\nT\nNIL\nT\nT\n");
@@ -80,7 +90,12 @@ fn mccarthy_1960_symbolic_differentiation() {
     let src = include_str!("../examples/diff.lisp");
     let exprs = parse_program(src).unwrap();
     let (compiled, _) = compile_program("diff.lisp", src, &exprs).unwrap();
-    assert!(compiled.source_map.bind(&compiled.program).is_ok());
+    assert!(
+        compiled
+            .source_map
+            .bind(compiled.verified.program())
+            .is_ok()
+    );
 
     let (out, last) = run_source_captured(src).unwrap();
     assert_eq!(out, "(PLUS (PLUS X X) 3)\n(A B C)\n6\n");
@@ -92,7 +107,12 @@ fn mccarthy_1960_classics_ff_subst_flatten_quicksort() {
     let src = include_str!("../examples/classic_1960.lisp");
     let exprs = parse_program(src).unwrap();
     let (compiled, _) = compile_program("classic_1960.lisp", src, &exprs).unwrap();
-    assert!(compiled.source_map.bind(&compiled.program).is_ok());
+    assert!(
+        compiled
+            .source_map
+            .bind(compiled.verified.program())
+            .is_ok()
+    );
 
     let (out, last) = run_source_captured(src).unwrap();
     assert_eq!(
@@ -366,7 +386,7 @@ fn apply_dispatches_all_lambda_ids_through_one_table() {
     let apply = compiled
         .verified
         .functions()
-        .find(|f| compiled.program.function_name(f.id()) == Some("lisp_apply"))
+        .find(|f| compiled.verified.program().function_name(f.id()) == Some("lisp_apply"))
         .unwrap();
     let count = |op| apply.instructions().filter(|i| i.opcode == op).count();
     assert_eq!(count(Opcode::BrTable), 1);
