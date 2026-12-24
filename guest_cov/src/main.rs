@@ -10,7 +10,7 @@ use execution_tape::source::SourceMap;
 use execution_tape::trace::{CodeLocation, SpanId, TraceLocation, TraceMask, TraceSink};
 use execution_tape::verifier::VerifiedProgram;
 use execution_tape::vm::Limits;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
 
@@ -54,32 +54,20 @@ fn collect_line_coverage(
     sink: &PcHitSink,
 ) -> Result<GuestFileReport, Box<dyn std::error::Error>> {
     let bound = source_map.bind(verified.program())?;
-    let mut executable_lines: BTreeSet<usize> = BTreeSet::new();
     let mut line_hits: BTreeMap<usize, u64> = BTreeMap::new();
 
     for function in verified.functions() {
         let fid = function.id();
-        let mut active_line: Option<usize> = None;
         for instr in function.instructions() {
             let loc = CodeLocation {
                 func: fid,
                 pc: instr.pc,
             };
-            if let Some(sr) = bound.lookup(loc) {
-                let start_line = sr.start().line;
-                executable_lines.insert(start_line);
-                active_line = Some(start_line);
-            }
-            if let Some(line) = active_line
-                && let Some(&count) = sink.hits.get(&loc)
-            {
-                *line_hits.entry(line).or_insert(0) += count;
+            if let Some((_, range)) = bound.lookup_at_or_before(loc) {
+                let hits = sink.hits.get(&loc).copied().unwrap_or_default();
+                *line_hits.entry(range.start().line).or_default() += hits;
             }
         }
-    }
-
-    for line in executable_lines {
-        line_hits.entry(line).or_insert(0);
     }
 
     let executed_instrs: u64 = sink.hits.values().copied().sum();
@@ -524,16 +512,12 @@ fn trace_scheme_r7rs(root: &Path) -> Result<GuestFileReport, Box<dyn std::error:
         let bound = compiled.source_map.bind(compiled.verified.program())?;
         for function in compiled.verified.functions() {
             let fid = function.id();
-            let mut active_line: Option<usize> = None;
             for instr in function.instructions() {
                 let loc = CodeLocation {
                     func: fid,
                     pc: instr.pc,
                 };
-                if let Some(sr) = bound.lookup(loc) {
-                    active_line = Some(sr.start().line);
-                }
-                if let Some(full_line) = active_line
+                if let Some(full_line) = bound.lookup_at_or_before(loc).map(|(_, r)| r.start().line)
                     && full_line > prelude_line_count
                     && let Some(&count) = sink.hits.get(&loc)
                 {
