@@ -364,35 +364,28 @@ fn lower_assigns(node: SyntaxNode<'_, '_, '_>) -> Result<Vec<(LValue, Expr)>, Pa
 }
 
 fn lower_expr(node: SyntaxNode<'_, '_, '_>) -> Result<Expr, ParseError> {
-    match node.element().alternative_name {
-        Some("rel") => {
-            let lhs = lower_arith(req_binding(node, "lhs"))?;
-            let op_node = req_binding(node, "op");
-            let op = match op_node.element().alternative_name {
-                Some("eq") => RelOp::Eq,
-                Some("ne" | "ne_rev" | "ne_hash") => RelOp::Ne,
-                Some("lt") => RelOp::Lt,
-                Some("le") => RelOp::Le,
-                Some("gt") => RelOp::Gt,
-                Some("ge") => RelOp::Ge,
-                _ => unreachable!("grammar guarantees valid alternative"),
-            };
-            let rhs = lower_arith(req_binding(node, "rhs"))?;
-            Ok(Expr {
-                kind: ExprKind::Rel {
-                    op,
-                    lhs: Box::new(lhs),
-                    rhs: Box::new(rhs),
-                },
-                range: node.span().start..node.span().end,
-            })
-        }
-        Some("arith") => {
-            let a = req_rule(node, "arith");
-            lower_arith(a)
-        }
+    let lhs = lower_arith(req_binding(node, "lhs"))?;
+    let Some(op_node) = node.child_by_binding("op") else {
+        return Ok(lhs);
+    };
+    let op = match op_node.element().alternative_name {
+        Some("eq") => RelOp::Eq,
+        Some("ne" | "ne_rev" | "ne_hash") => RelOp::Ne,
+        Some("lt") => RelOp::Lt,
+        Some("le") => RelOp::Le,
+        Some("gt") => RelOp::Gt,
+        Some("ge") => RelOp::Ge,
         _ => unreachable!("grammar guarantees valid alternative"),
-    }
+    };
+    let rhs = lower_arith(req_binding(node, "rhs"))?;
+    Ok(Expr {
+        kind: ExprKind::Rel {
+            op,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+        },
+        range: node.span().start..node.span().end,
+    })
 }
 
 fn lower_arith(node: SyntaxNode<'_, '_, '_>) -> Result<Expr, ParseError> {
@@ -564,6 +557,24 @@ fn generated_lines_keep_absolute_spans_when_reusing_the_parser() {
         assert_eq!(actual.root(), expected.root());
         offset += line.len() + 1;
     }
+}
+
+#[test]
+fn nested_expressions_stay_within_the_generated_parser_budget() {
+    // Exercise the generated path directly. The interpreter fallback in
+    // parse_program would hide a work-limit error on either input.
+    let source = format!("10 PRINT (((({}1))))", "1+".repeat(99));
+    let actual = generated::parse(&source, 17).unwrap();
+    let expected = compiled_grammar()
+        .parser()
+        .parse("line", &source, 17)
+        .unwrap();
+    assert_eq!(actual.root(), expected.root());
+
+    assert!(matches!(
+        generated::parse("10 PRINT (((((((?)))))))", 17),
+        Err(arbeto::ReduceError::NoMatch { .. })
+    ));
 }
 
 #[test]

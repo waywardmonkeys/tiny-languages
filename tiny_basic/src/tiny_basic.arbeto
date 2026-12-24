@@ -77,9 +77,10 @@ rule relop = `<=` #le | `<>` #ne | `><` #ne_rev | `>=` #ge | `=` #eq | `<` #lt |
 // Lowest precedence: relational comparison (`expr` -> `arith relop arith` returning 1 or 0)
 // Next: `+`/`-`, then `*`/`/`, then primary factors (`(expr)` allows relational ops anywhere,
 // e.g. `C=(2>1)+(2>=2)` and `IF (@(2)=1)*(@(1)=0) GOTO 181`!)
-// Once an operator matches, require its right operand. A cut (^) keeps
-// the diagnostic at the missing operand instead of backtracking to the left.
-rule expr = lhs:arith op:^relop rhs:arith #rel | arith #arith
+// Parse the left side once, even when parentheses nest. The cut (^)
+// requires a right operand after a comparison operator. An optional
+// suffix would let an incomplete comparison fall back to plain arithmetic.
+rule expr = lhs:arith (op:^relop rhs:arith | !relop)
 rule arith = lhs:arith ^`+` rhs:term #add | lhs:arith ^`-` rhs:term #sub | unary-expr #unary | term #term
 rule unary-expr = `-` value:term #neg | `+` value:term #pos
 rule term = lhs:term ^`*` rhs:factor #mul | lhs:term ^`/` rhs:factor #div | factor #factor

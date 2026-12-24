@@ -58,9 +58,10 @@ rule call-arg = !stmt-boundary expr
 rule stmt-boundary = kw-to | kw-end | kw-repeat | kw-ifelse | kw-if | kw-make | kw-setxy | kw-setpencolor | kw-fd | kw-bk | kw-rt | kw-lt | kw-setx | kw-sety | kw-seth | kw-setpensize | kw-arc | kw-pu | kw-pd | kw-home | kw-cs | kw-clean | kw-ht | kw-st | kw-print | kw-output | kw-stop
 
 // Expressions (with relational comparisons returning 1.0/0.0, `+`/`-`, `*`/`/`, unary `-`, built-in functions, `:var`, `REPCOUNT`)
-// Once an operator matches, require its right operand. A cut (^) keeps
-// the diagnostic at the missing operand instead of backtracking to the left.
-rule expr = lhs:arith op:^relop rhs:arith #rel | arith #arith
+// Parse the left side once, even when parentheses nest. The cut (^)
+// requires a right operand after a comparison operator. An optional
+// suffix would let an incomplete comparison fall back to plain arithmetic.
+rule expr = lhs:arith (op:^relop rhs:arith | !relop)
 rule relop = `<=` #le | `<>` #ne | `>=` #ge | `=` #eq | `<` #lt | `>` #gt
 
 rule arith = lhs:arith ^`+` rhs:term #add | lhs:arith ^bin-minus rhs:term #sub | unary-expr #unary | term #term
