@@ -253,6 +253,55 @@ pub fn make_dynamic_host(
     Ok(host)
 }
 
+use execution_tape::opcode::Opcode;
+use execution_tape::program::Pc;
+use execution_tape::trace::{ScopeKind, SpanId, TraceLocation, TraceSink};
+
+/// Events observed by the VM during a profile interval, independent of fuel.
+#[derive(Default)]
+#[wasm_bindgen]
+pub struct TapeProfile {
+    /// Executed Tape instructions, including imports.
+    pub instructions: u64,
+    /// Conditional branches, jumps and jump tables.
+    pub branches: u64,
+    /// Calls to host imports, including C memory operations.
+    pub imports: u64,
+    /// Calls to C load imports.
+    pub loads: u64,
+    /// Calls to C store imports.
+    pub stores: u64,
+}
+
+impl TraceSink for TapeProfile {
+    fn instr(&mut self, _: &Program, _: TraceLocation, _: Pc, _: Option<SpanId>, opcode: u16) {
+        self.instructions += 1;
+        if matches!(
+            Opcode::from_code(opcode),
+            Some(Opcode::Br | Opcode::Jmp | Opcode::BrArgs | Opcode::JmpArgs | Opcode::BrTable)
+        ) {
+            self.branches += 1;
+        }
+    }
+
+    fn scope_enter(
+        &mut self,
+        program: &Program,
+        kind: ScopeKind,
+        _: usize,
+        _: TraceLocation,
+        _: Option<SpanId>,
+    ) {
+        if let ScopeKind::HostCall { symbol, .. } = kind {
+            self.imports += 1;
+            if let Ok(name) = program.symbol_str(symbol) {
+                self.loads += u64::from(name.starts_with("c.load"));
+                self.stores += u64::from(name.starts_with("c.store"));
+            }
+        }
+    }
+}
+
 /// Interactive `requestAnimationFrame`-driven tape session!
 ///
 /// Resumes a paused `execution_tape::Vm` computation for a bounded instruction
@@ -265,6 +314,7 @@ pub struct TapeSession {
     program: Program,
     saved: Option<ComputationId>,
     total_instrs: u64,
+    profile: Option<TapeProfile>,
     value: String,
     error: String,
 }
@@ -315,6 +365,7 @@ impl TapeSession {
             program: program_out,
             saved: Some(comp_id),
             total_instrs: 0,
+            profile: None,
             value: String::new(),
             error: String::new(),
         })
@@ -339,7 +390,10 @@ impl TapeSession {
 
         let mut remaining = u64::from(max_instrs.max(1));
         let chunk = 512u64;
-        let opts = TurnOptions::default();
+        let mut opts = TurnOptions::default();
+        if let Some(profile) = self.profile.as_mut() {
+            opts = opts.trace(TraceMask::INSTR | TraceMask::HOST, profile);
+        }
         let mut turn = match self.vm.resume(comp_id, opts) {
             Ok(t) => t,
             Err(e) => {
@@ -463,9 +517,18 @@ impl TapeSession {
             .unwrap_or_default()
     }
 
-    /// Keep `TraceMask` referenced cleanly if needed later; returns `true` if a framebuffer is declared.
+    /// Reset counters and trace subsequent slices. Time a separate untraced session.
+    pub fn start_profile(&mut self) {
+        self.profile = Some(TapeProfile::default());
+    }
+
+    /// Stop tracing and take the counters for the measured interval.
+    pub fn finish_profile(&mut self) -> Option<TapeProfile> {
+        self.profile.take()
+    }
+
+    /// Return whether a framebuffer is declared.
     pub fn has_framebuffer(&self) -> bool {
-        let _ = TraceMask::NONE;
         self.vm.host().state().framebuffer.is_some()
     }
 }
