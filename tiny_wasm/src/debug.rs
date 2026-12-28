@@ -12,7 +12,9 @@ use execution_tape::program::{Pc, Program};
 use execution_tape::source::SourceMap;
 use execution_tape::trace::{CodeLocation, SpanId, TraceLocation, TraceMask, TraceSink};
 use execution_tape::value::{FuncId, FuncRef, Value};
-use execution_tape::vm::{ComputationId, Limits, RunStatus, TurnOptions, TurnOutcome, Vm};
+use execution_tape::vm::{
+    ComputationId, DebugStop, Limits, StepMode as Motion, TurnOptions, TurnOutcome, Vm,
+};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io;
@@ -274,139 +276,24 @@ impl DebugSession {
         self.build_snapshot()
     }
 
-    /// Step forward until execution reaches a different mapped source line
-    /// (or hits a breakpoint, completes, or traps).
+    /// Advance to the next mapped line, or one instruction on unmapped tapes.
     pub fn step_line(&mut self) -> DebugSnapshot {
-        self.hit_breakpoint = false;
-        let Some(comp_id) = self.saved.take() else {
-            return self.build_snapshot();
-        };
-        let (outcome, hit_bp) = match &mut self.vm {
-            DebugVm::Basic(vm) => drive_step_line(
-                vm,
-                comp_id,
-                &self.source_lines,
-                &self.breakpoints,
-                &self.line_breakpoints,
-                &mut self.trace,
-            ),
-            DebugVm::Forth(vm) => drive_step_line(
-                vm,
-                comp_id,
-                &self.source_lines,
-                &self.breakpoints,
-                &self.line_breakpoints,
-                &mut self.trace,
-            ),
-            DebugVm::Lisp(vm) => drive_step_line(
-                vm,
-                comp_id,
-                &self.source_lines,
-                &self.breakpoints,
-                &self.line_breakpoints,
-                &mut self.trace,
-            ),
-            DebugVm::Scheme(vm) => drive_step_line(
-                vm,
-                comp_id,
-                &self.source_lines,
-                &self.breakpoints,
-                &self.line_breakpoints,
-                &mut self.trace,
-            ),
-            DebugVm::Logo(vm) => drive_step_line(
-                vm,
-                comp_id,
-                &self.source_lines,
-                &self.breakpoints,
-                &self.line_breakpoints,
-                &mut self.trace,
-            ),
-            DebugVm::C(vm) => drive_step_line(
-                vm,
-                comp_id,
-                &self.source_lines,
-                &self.breakpoints,
-                &self.line_breakpoints,
-                &mut self.trace,
-            ),
-        };
-        self.hit_breakpoint = hit_bp;
-        self.apply_outcome(outcome);
-        self.build_snapshot()
+        self.run_step_mode(StepMode::Line)
     }
 
-    /// Step over function calls: advance to the next source line at or above the
-    /// current call-stack depth (or until a breakpoint, completion, or trap).
+    /// Advance to the next line in this activation or stop when it retires.
     pub fn step_over(&mut self) -> DebugSnapshot {
         self.run_step_mode(StepMode::Over)
     }
 
-    /// Step out of the current function call: run until the call-stack depth drops
-    /// below its current depth (or until a breakpoint, completion, or trap).
+    /// Run until this activation retires, including a tail call or unwind.
     pub fn step_out(&mut self) -> DebugSnapshot {
         self.run_step_mode(StepMode::Out)
     }
 
     /// Run until a bytecode or source-line breakpoint is hit, the program completes, or a trap occurs.
     pub fn continue_run(&mut self) -> DebugSnapshot {
-        self.hit_breakpoint = false;
-        let Some(comp_id) = self.saved.take() else {
-            return self.build_snapshot();
-        };
-        let (outcome, hit_bp) = match &mut self.vm {
-            DebugVm::Basic(vm) => drive_until_bp(
-                vm,
-                comp_id,
-                &self.source_lines,
-                &self.breakpoints,
-                &self.line_breakpoints,
-                &mut self.trace,
-            ),
-            DebugVm::Forth(vm) => drive_until_bp(
-                vm,
-                comp_id,
-                &self.source_lines,
-                &self.breakpoints,
-                &self.line_breakpoints,
-                &mut self.trace,
-            ),
-            DebugVm::Lisp(vm) => drive_until_bp(
-                vm,
-                comp_id,
-                &self.source_lines,
-                &self.breakpoints,
-                &self.line_breakpoints,
-                &mut self.trace,
-            ),
-            DebugVm::Scheme(vm) => drive_until_bp(
-                vm,
-                comp_id,
-                &self.source_lines,
-                &self.breakpoints,
-                &self.line_breakpoints,
-                &mut self.trace,
-            ),
-            DebugVm::Logo(vm) => drive_until_bp(
-                vm,
-                comp_id,
-                &self.source_lines,
-                &self.breakpoints,
-                &self.line_breakpoints,
-                &mut self.trace,
-            ),
-            DebugVm::C(vm) => drive_until_bp(
-                vm,
-                comp_id,
-                &self.source_lines,
-                &self.breakpoints,
-                &self.line_breakpoints,
-                &mut self.trace,
-            ),
-        };
-        self.hit_breakpoint = hit_bp;
-        self.apply_outcome(outcome);
-        self.build_snapshot()
+        self.run_step_mode(StepMode::Continue)
     }
 }
 
@@ -794,6 +681,8 @@ fn drive_one<H: execution_tape::host::Host>(
 
 #[derive(Clone, Copy)]
 enum StepMode {
+    Continue,
+    Line,
     Over,
     Out,
 }
@@ -813,198 +702,54 @@ fn drive_step_mode<H: execution_tape::host::Host>(
         Err(e) => return (Err(format!("{e:?}")), false),
     };
 
-    let (start_depth, start_line) = {
-        let insp = turn.inspect();
-        let frames: Vec<_> = insp.frames().collect();
-        let depth = frames.len();
-        let line = frames
-            .first()
-            .and_then(|f| {
-                source_lines
-                    .get(&(f.location.func.0, f.location.pc.0))
-                    .copied()
+    let origin = turn.inspect().frames().next().expect("paused frame");
+    let start = source_lines
+        .get(&(origin.location.func.0, origin.location.pc.0))
+        .copied();
+    let mut previous = start;
+    let motion = match mode {
+        StepMode::Over => Motion::Over(origin.activation.clone()),
+        StepMode::Out => Motion::Out(origin.activation.clone()),
+        StepMode::Line if source_lines.is_empty() => Motion::Into,
+        StepMode::Line | StepMode::Continue => Motion::Continue,
+    };
+    let mut hit_bp = false;
+    while turn.work().instructions < DEBUG_FUEL {
+        let remaining = DEBUG_FUEL - turn.work().instructions;
+        let stop = if matches!(mode, StepMode::Continue)
+            && breakpoints.is_empty()
+            && line_breakpoints.is_empty()
+        {
+            turn.drive(remaining).map(DebugStop::Status)
+        } else {
+            turn.drive_until(remaining, &motion, |loc| {
+                let key = (loc.func.0, loc.pc.0);
+                let current = source_lines.get(&key).copied();
+                hit_bp = breakpoints.contains(&key)
+                    || (current != previous
+                        && current.is_some_and(|line| line_breakpoints.contains(&line)));
+                previous = current;
+                hit_bp || (matches!(mode, StepMode::Line) && current.is_some() && current != start)
             })
-            .unwrap_or(0);
-        (depth, line)
-    };
-    let mut last_line = start_line;
-    let mut hit_bp = false;
-
-    for _ in 0..DEBUG_FUEL {
-        match turn.drive(1) {
-            Ok(RunStatus::Complete) => break,
-            Ok(_) => {
-                let (cur_depth, loc) = {
-                    let insp = turn.inspect();
-                    let frames: Vec<_> = insp.frames().collect();
-                    let top = frames.first().map(|f| (f.location.func.0, f.location.pc.0));
-                    (frames.len(), top)
-                };
-                if let Some(loc) = loc {
-                    let cur_line = source_lines.get(&loc).copied().unwrap_or(0);
-                    if breakpoints.contains(&loc) {
-                        hit_bp = true;
-                        break;
-                    }
-                    if cur_line > 0 && cur_line != last_line && line_breakpoints.contains(&cur_line)
-                    {
-                        hit_bp = true;
-                        break;
-                    }
-                    match mode {
-                        StepMode::Over => {
-                            if cur_depth <= start_depth
-                                && ((cur_line > 0 && cur_line != start_line)
-                                    || (start_line == 0 && cur_depth <= start_depth))
-                            {
-                                break;
-                            }
-                        }
-                        StepMode::Out => {
-                            if cur_depth < start_depth {
-                                break;
-                            }
-                        }
-                    }
-                    last_line = cur_line;
-                }
-            }
-            Err(trap) => return (Ok(TurnOutcome::Trapped(trap)), false),
-        }
-    }
-
-    let res = turn
-        .finish()
-        .map_err(|_| "failed to save paused debug computation".to_string());
-    (res, hit_bp)
-}
-
-fn drive_step_line<H: execution_tape::host::Host>(
-    vm: &mut Vm<H>,
-    comp_id: ComputationId,
-    source_lines: &HashMap<(u32, u32), u32>,
-    breakpoints: &HashSet<(u32, u32)>,
-    line_breakpoints: &HashSet<u32>,
-    trace: &mut DebugTrace,
-) -> (Result<TurnOutcome, String>, bool) {
-    let opts = TurnOptions::default().trace(TraceMask::INSTR, trace);
-    let mut turn = match vm.resume(comp_id, opts) {
-        Ok(t) => t,
-        Err(e) => return (Err(format!("{e:?}")), false),
-    };
-
-    let start_line = turn
-        .inspect()
-        .frames()
-        .next()
-        .and_then(|f| {
-            source_lines
-                .get(&(f.location.func.0, f.location.pc.0))
-                .copied()
-        })
-        .unwrap_or(0);
-
-    let mut hit_bp = false;
-    for _ in 0..DEBUG_FUEL {
-        match turn.drive(1) {
-            Ok(RunStatus::Complete) => break,
-            Ok(_) => {
-                let paused_at = turn
-                    .inspect()
-                    .frames()
-                    .next()
-                    .map(|f| (f.location.func.0, f.location.pc.0));
-                if let Some(loc) = paused_at {
-                    let cur_line = source_lines.get(&loc).copied().unwrap_or(0);
-                    if breakpoints.contains(&loc) {
-                        hit_bp = true;
-                        break;
-                    }
-                    if cur_line > 0 && cur_line != start_line {
-                        if line_breakpoints.contains(&cur_line) {
-                            hit_bp = true;
-                        }
-                        break;
-                    }
-                }
-            }
-            Err(trap) => return (Ok(TurnOutcome::Trapped(trap)), false),
-        }
-    }
-
-    let res = turn
-        .finish()
-        .map_err(|_| "failed to save paused debug computation".to_string());
-    (res, hit_bp)
-}
-
-fn drive_until_bp<H: execution_tape::host::Host>(
-    vm: &mut Vm<H>,
-    comp_id: ComputationId,
-    source_lines: &HashMap<(u32, u32), u32>,
-    breakpoints: &HashSet<(u32, u32)>,
-    line_breakpoints: &HashSet<u32>,
-    trace: &mut DebugTrace,
-) -> (Result<TurnOutcome, String>, bool) {
-    let opts = TurnOptions::default().trace(TraceMask::INSTR, trace);
-    let mut turn = match vm.resume(comp_id, opts) {
-        Ok(t) => t,
-        Err(e) => return (Err(format!("{e:?}")), false),
-    };
-
-    if breakpoints.is_empty() && line_breakpoints.is_empty() {
-        return match turn.drive(DEBUG_FUEL) {
-            Ok(_) => (
-                turn.finish()
-                    .map_err(|_| "failed to save paused debug computation".to_string()),
-                false,
-            ),
-            Err(trap) => (Ok(TurnOutcome::Trapped(trap)), false),
         };
-    }
-
-    let mut last_line = turn
-        .inspect()
-        .frames()
-        .next()
-        .and_then(|f| {
-            source_lines
-                .get(&(f.location.func.0, f.location.pc.0))
-                .copied()
-        })
-        .unwrap_or(0);
-
-    let mut hit_bp = false;
-    for _ in 0..DEBUG_FUEL {
-        match turn.drive(1) {
-            Ok(RunStatus::Complete) => break,
-            Ok(_) => {
-                let paused_at = turn
-                    .inspect()
-                    .frames()
-                    .next()
-                    .map(|f| (f.location.func.0, f.location.pc.0));
-                if let Some(loc) = paused_at {
-                    let cur_line = source_lines.get(&loc).copied().unwrap_or(0);
-                    if breakpoints.contains(&loc) {
-                        hit_bp = true;
-                        break;
-                    }
-                    // Trigger a source-line breakpoint only when entering that line
-                    // (so clicking Continue while paused on a line breakpoint runs past it
-                    // and pauses again the next time the loop re-enters that line!)
-                    if cur_line > 0 && cur_line != last_line && line_breakpoints.contains(&cur_line)
-                    {
-                        hit_bp = true;
-                        break;
-                    }
-                    last_line = cur_line;
-                }
+        match stop {
+            // Skip instructions on the same line only while the original frame still exists.
+            Ok(DebugStop::Step(_))
+                if matches!(mode, StepMode::Over)
+                    && start.is_some()
+                    && (previous == start || previous.is_none())
+                    && turn
+                        .inspect()
+                        .frames()
+                        .next()
+                        .is_some_and(|f| f.activation == origin.activation) =>
+            {
+                continue;
             }
+            Ok(_) => break,
             Err(trap) => return (Ok(TurnOutcome::Trapped(trap)), false),
         }
     }
-
     let res = turn
         .finish()
         .map_err(|_| "failed to save paused debug computation".to_string());
@@ -1019,15 +764,14 @@ fn inspect_vm<H: execution_tape::host::Host>(
     let Ok(mut insp) = vm.inspect(id) else {
         return (-1, -1, String::new(), String::new());
     };
-    let paused: Vec<_> = insp.frames().collect();
-    let Some(top) = paused.first() else {
+    let Some(top) = insp.frames().next() else {
         return (-1, -1, String::new(), String::new());
     };
     let func_id = top.location.func.0 as i32;
     let pc = top.location.pc.0 as i32;
 
     let mut frames_txt = String::new();
-    for (idx, frame) in paused.iter().enumerate() {
+    for (idx, frame) in insp.frames().enumerate() {
         let fid = frame.location.func.0;
         let fname = program.function_name(frame.location.func).unwrap_or("anon");
         let marker = if idx == 0 { "▶" } else { " " };
