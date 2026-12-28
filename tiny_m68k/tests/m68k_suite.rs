@@ -82,3 +82,19 @@ fn m68k_aline_mac_trap_lowers_to_named_host_call() {
         other => panic!("expected HostCallFailed(Mac_InitFonts), got {other:?}"),
     }
 }
+
+#[test]
+fn indirect_jump_requires_a_translated_instruction_or_zero() {
+    use tiny_m68k::translator::TRAP_UNMAPPED_PC;
+    // MOVEA.L #address,A0 then JMP (A0). Offset 2 is an extension word,
+    // offset 1 is odd and offset 8 is beyond the chunk.
+    for offset in [1, 2, 8] {
+        let code = [0x20, 0x7c, 0, 1, 0, offset, 0x4e, 0xd0];
+        assert!(matches!(
+            run_m68k_bytes(&code),
+            Err(Trap::TrapCode(TRAP_UNMAPPED_PC))
+        ));
+    }
+    let code = [0x20, 0x7c, 0, 0, 0, 0, 0x4e, 0xd0];
+    assert_eq!(run_m68k_bytes(&code).unwrap(), 0);
+}

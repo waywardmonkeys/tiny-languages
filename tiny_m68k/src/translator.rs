@@ -36,6 +36,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use tiny_c::compiler::{SYM_LOAD8U, SYM_STORE8};
 
 // Execution-tape global indices for 68000 CPU registers & flags
+/// A nonzero control transfer had no translated instruction at its address.
+pub const TRAP_UNMAPPED_PC: u32 = 0x68_0000;
+
 const G_D0: u32 = 0;
 const G_A0: u32 = 8;
 const G_SP: u32 = 15; // A7
@@ -725,7 +728,10 @@ fn emit_main_dispatcher(
     asm.br(is_done, exit_lbl, check_chunks);
     asm.place(check_chunks).expect("place check_chunks");
 
-    emit_chunk_bsearch(&mut asm, r_pc, chunk_fids, loop_lbl, exit_lbl);
+    let invalid = asm.label_named("unmapped_chunk");
+    emit_chunk_bsearch(&mut asm, r_pc, chunk_fids, loop_lbl, invalid);
+    asm.place(invalid).expect("place invalid address");
+    asm.trap(TRAP_UNMAPPED_PC);
 
     asm.place(exit_lbl).expect("place exit");
     let r_d0 = asm.alloc_register(ValueType::I64);
@@ -1985,12 +1991,26 @@ fn emit_chunk_fn(
     }
     let exit_lbl = asm.label_named("seg_exit");
 
-    // Emit binary-search PC dispatch tree at entry of this segment function!
-    // O(log N) comparisons (~11 comparisons for 2000 instructions) -> super fast & clean!
+    // A byte-indexed table preserves exact PCs, including holes and odd addresses.
+    // Bound the table by instruction count so sparse chunks stay compact.
+    let invalid = asm.label_named("unmapped_instruction");
     let r_pc = asm.alloc_register(ValueType::I64);
     asm.global_get(r_pc, G_NEXT_PC);
-    let sorted_pcs: Vec<u32> = insns.iter().map(|i| i.pc).collect();
-    emit_pc_bsearch(&mut asm, r_pc, &sorted_pcs, &labels, exit_lbl);
+    if (seg_end - seg_base) as usize <= 6 * insns.len() {
+        let base = asm.alloc_register(ValueType::I64);
+        let index = asm.alloc_register(ValueType::I64);
+        asm.const_i64(base, i64::from(seg_base))
+            .i64_sub(index, r_pc, base);
+        let targets: Vec<_> = (seg_base..seg_end)
+            .map(|pc| labels.get(&pc).copied().unwrap_or(invalid))
+            .collect();
+        asm.br_table(index, &targets, invalid);
+    } else {
+        let pcs: Vec<_> = insns.iter().map(|i| i.pc).collect();
+        emit_pc_bsearch(&mut asm, r_pc, &pcs, &labels, invalid);
+    }
+    asm.place(invalid).expect("place invalid PC");
+    asm.trap(TRAP_UNMAPPED_PC);
 
     let mut em = SegEmitter {
         asm,
