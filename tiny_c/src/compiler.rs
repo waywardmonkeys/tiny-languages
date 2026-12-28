@@ -34,7 +34,12 @@ use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
 
-/// Host ABI symbols used by compiled C89 tapes.
+// Host ABI symbols used by compiled C89 tapes.
+/// Big-endian word and longword operations for translated guest code.
+pub const SYM_LOAD16BE: &str = "c.load16be";
+pub const SYM_LOAD32BE: &str = "c.load32be";
+pub const SYM_STORE16BE: &str = "c.store16be";
+pub const SYM_STORE32BE: &str = "c.store32be";
 pub const SYM_LOAD8S: &str = "c.load8s";
 pub const SYM_LOAD8U: &str = "c.load8u";
 pub const SYM_LOAD16S: &str = "c.load16s";
