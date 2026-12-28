@@ -39,6 +39,25 @@ pub enum PixelFormat {
     Rgba32,
 }
 
+// Expand one packed byte into eight opaque MSB-first pixels at a time.
+static MONO_RGBA: [[u8; 32]; 256] = {
+    let mut rows = [[255; 32]; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        let mut x = 0;
+        while x < 8 {
+            if byte & (0x80 >> x) != 0 {
+                rows[byte][4 * x] = 0;
+                rows[byte][4 * x + 1] = 0;
+                rows[byte][4 * x + 2] = 0;
+            }
+            x += 1;
+        }
+        byte += 1;
+    }
+    rows
+};
+
 /// Describes a framebuffer living inside [`CHostState::memory`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FramebufferDesc {
@@ -235,43 +254,37 @@ impl<R, W> CHostState<R, W> {
     }
 
     /// Unpack the guest framebuffer into tightly packed `width * height * 4` RGBA bytes.
+    /// Returns `None` if a row is too short or the framebuffer exceeds guest memory.
     pub fn blit_framebuffer_rgba(&self) -> Option<Vec<u8>> {
         let fb = self.framebuffer?;
         let w = fb.width as usize;
         let h = fb.height as usize;
         let stride = fb.stride as usize;
         let base = usize::try_from(fb.addr).ok()?;
-        let need = h.checked_mul(stride)?;
-        if base.checked_add(need)? > self.memory.len() {
+        let row_bytes = w.checked_mul(4)?;
+        let required = match fb.format {
+            PixelFormat::Mono1 => w.div_ceil(8),
+            PixelFormat::Rgba32 => row_bytes,
+        };
+        if stride < required {
             return None;
         }
-        let mut rgba = vec![255u8; w * h * 4];
-        match fb.format {
-            PixelFormat::Mono1 => {
-                for y in 0..h {
-                    let row_off = base + y * stride;
-                    let dst_row = y * w * 4;
-                    for x in 0..w {
-                        let byte = self.memory[row_off + (x >> 3)];
-                        let bit = (byte >> (7 - (x & 7))) & 1;
-                        // Classic Mac 1-bit: 1 = black, 0 = white
-                        let v = if bit != 0 { 0u8 } else { 255u8 };
-                        let p = dst_row + x * 4;
-                        rgba[p] = v;
-                        rgba[p + 1] = v;
-                        rgba[p + 2] = v;
-                        rgba[p + 3] = 255;
+        let src = self.memory.get(base..)?.get(..h.checked_mul(stride)?)?;
+        let mut rgba = Vec::with_capacity(h.checked_mul(row_bytes)?);
+        if w == 0 {
+            return Some(rgba);
+        }
+        for row in src.chunks_exact(stride) {
+            match fb.format {
+                PixelFormat::Mono1 => {
+                    for &byte in &row[..w / 8] {
+                        rgba.extend_from_slice(&MONO_RGBA[byte as usize]);
+                    }
+                    if !w.is_multiple_of(8) {
+                        rgba.extend_from_slice(&MONO_RGBA[row[w / 8] as usize][..(w % 8) * 4]);
                     }
                 }
-            }
-            PixelFormat::Rgba32 => {
-                for y in 0..h {
-                    let row_off = base + y * stride;
-                    let dst_row = y * w * 4;
-                    let row_bytes = (w * 4).min(stride);
-                    rgba[dst_row..dst_row + row_bytes]
-                        .copy_from_slice(&self.memory[row_off..row_off + row_bytes]);
-                }
+                PixelFormat::Rgba32 => rgba.extend_from_slice(&row[..row_bytes]),
             }
         }
         Some(rgba)
@@ -1144,4 +1157,65 @@ pub fn run_source_captured(
     let (code, vm) = run_compiled(&compiled, entry, state, limits)?;
     let out = String::from_utf8(vm.host().state().writer.clone())?;
     Ok((code, out))
+}
+
+#[cfg(test)]
+mod framebuffer_tests {
+    use super::*;
+    use std::io;
+
+    #[test]
+    fn packed_rows_ignore_padding_and_tail_bits() {
+        let mut state = CHostState::new(
+            io::empty(),
+            Vec::<u8>::new(),
+            &DataSegment { bytes: vec![] },
+        );
+        let fb = FramebufferDesc {
+            addr: 8,
+            width: 9,
+            height: 2,
+            stride: 3,
+            format: PixelFormat::Mono1,
+        };
+        state.memory[8..14].copy_from_slice(&[0x81, 0x7f, 0xff, 0x40, 0x80, 0]);
+        state.set_framebuffer(fb);
+        let data = state.blit_framebuffer_rgba().unwrap();
+        assert_eq!(data.len(), 18 * 4);
+        for (i, pixel) in data.as_chunks::<4>().0.iter().enumerate() {
+            let value = if matches!(i, 0 | 7 | 10 | 17) { 0 } else { 255 };
+            assert_eq!(*pixel, [value, value, value, 255]);
+        }
+        state.set_framebuffer(FramebufferDesc { stride: 1, ..fb });
+        assert!(state.blit_framebuffer_rgba().is_none());
+        state.set_framebuffer(FramebufferDesc {
+            addr: state.memory.len() as i64 - 5,
+            ..fb
+        });
+        assert!(state.blit_framebuffer_rgba().is_none());
+    }
+
+    #[test]
+    fn rgba_rows_skip_padding_and_require_whole_pixels() {
+        let mut state = CHostState::new(
+            io::empty(),
+            Vec::<u8>::new(),
+            &DataSegment { bytes: vec![] },
+        );
+        let fb = FramebufferDesc {
+            addr: 8,
+            width: 1,
+            height: 2,
+            stride: 5,
+            format: PixelFormat::Rgba32,
+        };
+        state.memory[8..18].copy_from_slice(&[1, 2, 3, 4, 0, 5, 6, 7, 8, 0]);
+        state.set_framebuffer(fb);
+        assert_eq!(
+            state.blit_framebuffer_rgba().unwrap(),
+            [1, 2, 3, 4, 5, 6, 7, 8]
+        );
+        state.set_framebuffer(FramebufferDesc { stride: 3, ..fb });
+        assert!(state.blit_framebuffer_rgba().is_none());
+    }
 }

@@ -23,3 +23,11 @@ device work is included. Timings include measurement overhead.
 Counts come from one traced run. Branches are jumps and conditional or table
 branches. Loads and stores are subsets of imports. Counts measure frequency,
 not time spent inside a particular operation.
+
+On Apple silicon with Node 26.15.1, release Wasm and wasm-bindgen 0.2.131,
+the first gameplay sample was tick 154. The remaining 206 samples recorded
+1,644,032 instructions, 121,217 branches, 227,713 loads and 76,905 stores.
+The median gameplay blit dropped from 199 to 42 µs with byte-at-a-time
+monochrome expansion. The median VM slice including callbacks measured
+152 and 157 µs respectively. Both runs produced tape CRC 710662905 and
+frame stream CRC 2521934618. These timings depend on the machine.
