@@ -17,5 +17,5 @@ edition = "2024"
 version = "0.1.0"
 
 [workspace.dependencies]
-execution_tape = { git = "https://github.com/forest-rs/execution", rev = "8018842", features = ["std"] }
+execution_tape = { git = "https://github.com/forest-rs/execution", rev = "d0692a1b5b87af333e1a3a933907b1e43cb3bd2a", features = ["std"] }
 arbeto = { git = "https://github.com/forest-rs/interloko", rev = "7a358ee" }
