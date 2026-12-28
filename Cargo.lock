@@ -206,6 +206,7 @@ dependencies = [
  "tiny_forth",
  "tiny_lisp",
  "tiny_logo",
+ "tiny_m68k",
  "tiny_scheme",
  "wasm-bindgen",
 ]
