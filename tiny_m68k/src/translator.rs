@@ -22,7 +22,7 @@
 use crate::decoder::{AluOp, BitOp, Cond, DecodedInsn, Ea, InsnKind, ShiftKind, Size, decode_insn};
 use execution_tape::asm::{Asm, FunctionSig, Label, ProgramBuilder, Reg};
 use execution_tape::host::HostSig;
-use execution_tape::program::{HostSigId, Program, ValueType};
+use execution_tape::program::{HostSigId, Program, SpanId, ValueType};
 use execution_tape::value::FuncId;
 use execution_tape::verifier::VerifiedProgram;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -601,6 +601,7 @@ pub fn translate_image(image: &Mac68kImage) -> Result<TranslatedM68k, String> {
     data_blob.extend_from_slice(b"TINYC\0\0\0");
     data_blob.extend_from_slice(&static_mem);
     let _ = builder.const_bytes(&data_blob);
+    builder.const_bytes(tiny_c::runtime::M68K_DEBUG);
 
     let sym_entries: [(&str, i64); 2] = [
         ("A5_BASE", i64::from(image.a5_addr)),
@@ -2002,6 +2003,8 @@ fn emit_chunk_fn(
     for (idx, &ins) in insns.iter().enumerate() {
         let lbl = em.labels[&ins.pc];
         em.asm.place(lbl).expect("place insn label");
+        // Reserve zero for absent span IDs. Synthetic dispatch has no guest PC.
+        em.asm.span(SpanId::new(u64::from(ins.pc) + 1));
         let terminated = em.emit_insn(ins);
         if !terminated {
             let fall_pc = ins.pc + ins.len;
@@ -2017,7 +2020,9 @@ fn emit_chunk_fn(
     }
 
     em.asm.place(em.exit_lbl).expect("place seg_exit");
-    em.asm.ret(Reg::EFFECT, &[em.r_zero]);
+    em.asm
+        .span(SpanId::new(u64::MAX))
+        .ret(Reg::EFFECT, &[em.r_zero]);
     Ok(em.asm)
 }
 

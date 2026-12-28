@@ -23,6 +23,10 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::sync::Arc;
 
+/// Constant-pool marker for the 68k register layout and instruction spans.
+/// Spans 1 through 2^32 encode guest address + 1. Other spans are synthetic.
+pub const M68K_DEBUG: &[u8] = b"TINY68K\x01";
+
 /// Type alias for a `Vm` bound to [`CHostState`].
 pub type CVm<R, W> = Vm<DynamicCHost<R, W>>;
 
