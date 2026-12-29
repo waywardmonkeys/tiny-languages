@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tiny_c::runtime::{CHostState, DynamicCHost, extract_data_segment, find_entry_func};
 use tiny_m68k::translator::{CodeSegment, Mac68kImage, translate_image};
 
-fn run_m68k_bytes(code: &[u8]) -> Result<i64, Trap> {
+fn translate(code: &[u8]) -> tiny_m68k::translator::TranslatedM68k {
     let img = Mac68kImage {
         name: "test68k".into(),
         entry_point: 0x10000,
@@ -22,7 +22,11 @@ fn run_m68k_bytes(code: &[u8]) -> Result<i64, Trap> {
         glue_wrappers: HashMap::new(),
         named_addrs: HashMap::new(),
     };
-    let tr = translate_image(&img).expect("translate succeeds");
+    translate_image(&img).expect("translate succeeds")
+}
+
+fn run_m68k_bytes(code: &[u8]) -> Result<i64, Trap> {
+    let tr = translate(code);
     // Round-trip encode/decode the binary .tape just like the web UI!
     let encoded = tr.program.encode();
     let decoded = execution_tape::program::Program::decode(&encoded).expect("decode tape");
@@ -81,4 +85,19 @@ fn m68k_aline_mac_trap_lowers_to_named_host_call() {
         Trap::HostCallFailed { symbol, .. } => assert_eq!(symbol.as_ref(), "Mac_InitFonts"),
         other => panic!("expected HostCallFailed(Mac_InitFonts), got {other:?}"),
     }
+}
+
+#[test]
+fn literal_trap_and_dynamic_os_call_have_distinct_imports() {
+    // A literal A0FF followed by the Consulair OSCall helper.
+    let tr = translate(&[
+        0xa0, 0xff, 0x41, 0xfa, 0, 6, 0x30, 0x82, 0x20, 0x40, 0, 0, 0x4e, 0x75,
+    ]);
+    let sites = tr.verified.host_call_sites();
+    let names: Vec<_> = sites
+        .iter()
+        .map(|site| site.symbol())
+        .filter(|s| s.starts_with("Mac_"))
+        .collect();
+    assert_eq!(names, ["Mac_Trap_A0FF", "Mac_DynamicOSCall"]);
 }

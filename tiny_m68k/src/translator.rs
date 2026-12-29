@@ -2413,19 +2413,17 @@ impl<'a> SegEmitter<'a> {
                 let pb = self.get_reg(G_D0);
                 let tw = self.get_reg(G_D0 + 2);
                 let a1 = self.get_reg(G_A0 + 1);
-                let sig_id = if let Some(&(_, id)) = self.trap_sigs.get(&0xA0FF) {
-                    id
-                } else {
-                    let tname = "Mac_DynamicOSCall".to_string();
-                    let sig = HostSig {
+                // The helper has no literal A-line opcode. Let the builder intern
+                // its signature separately so a real A0FF retains its own trap.
+                let name = "Mac_DynamicOSCall";
+                self.external_traps.insert(name.to_string());
+                let sig_id = self.builder.host_sig_for(
+                    name,
+                    HostSig {
                         args: vec![ValueType::I64; 4],
                         rets: vec![ValueType::I64],
-                    };
-                    let id = self.builder.host_sig_for(&tname, sig);
-                    self.external_traps.insert(tname.clone());
-                    self.trap_sigs.insert(0xA0FF, (tname, id));
-                    id
-                };
+                    },
+                );
                 let r0 = self.const_i64(M68K_TRAP_REGS_ADDR);
                 let r4 = self.const_i64(M68K_TRAP_REGS_ADDR + 4);
                 let r8 = self.const_i64(M68K_TRAP_REGS_ADDR + 8);
