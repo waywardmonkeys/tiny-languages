@@ -101,3 +101,23 @@ fn literal_trap_and_dynamic_os_call_have_distinct_imports() {
         .collect();
     assert_eq!(names, ["Mac_Trap_A0FF", "Mac_DynamicOSCall"]);
 }
+
+#[test]
+fn unmapped_jumps_neither_finish_nor_spin() {
+    use tiny_m68k::translator::TRAP_UNMAPPED_PC;
+    // MOVEA.L #address,A0 then JMP (A0). Target an odd address,
+    // an extension word, and the first byte beyond the chunk.
+    for offset in [1, 2, 8] {
+        let code = [0x20, 0x7c, 0, 1, 0, offset, 0x4e, 0xd0];
+        let result = run_m68k_bytes(&code);
+        assert!(
+            matches!(result, Err(Trap::TrapCode(TRAP_UNMAPPED_PC))),
+            "offset {offset}: {result:?}"
+        );
+    }
+    // Zero still means normal completion, preserving D0.
+    assert_eq!(
+        run_m68k_bytes(&[0x70, 42, 0x20, 0x7c, 0, 0, 0, 0, 0x4e, 0xd0]).unwrap(),
+        42
+    );
+}

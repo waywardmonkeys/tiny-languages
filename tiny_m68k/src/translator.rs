@@ -48,6 +48,9 @@ const G_FLAG_V: u32 = 19;
 const G_FLAG_C: u32 = 20;
 const G_NEXT_PC: u32 = 21;
 
+/// A nonzero transfer target did not identify a translated instruction.
+pub const TRAP_UNMAPPED_PC: u32 = 0x68_0000;
+
 /// Fixed 16-byte register-bridge block in low RAM for A-line Mac traps:
 /// `[0x400]=SP, [0x404]=D0, [0x408]=A0, [0x40C]=A1` (32-bit LE).
 pub const M68K_TRAP_REGS_ADDR: i64 = 0x0400;
@@ -1177,7 +1180,10 @@ fn emit_main_dispatcher(
         }
     }
 
-    emit_chunk_bsearch(&mut asm, r_pc, chunk_fids, loop_lbl, exit_lbl);
+    let unmapped = asm.label_named("unmapped_chunk");
+    emit_chunk_bsearch(&mut asm, r_pc, chunk_fids, loop_lbl, unmapped);
+    asm.place(unmapped).expect("place unmapped chunk");
+    asm.trap(TRAP_UNMAPPED_PC);
 
     asm.place(exit_lbl).expect("place exit");
     let r_d0 = asm.alloc_register(ValueType::I64);
@@ -3055,7 +3061,10 @@ fn emit_chunk_fn(
     let r_pc = asm.alloc_register(ValueType::I64);
     asm.global_get(r_pc, G_NEXT_PC);
     let sorted_pcs: Vec<u32> = insns.iter().map(|i| i.pc).collect();
-    emit_pc_bsearch(&mut asm, r_pc, &sorted_pcs, &labels, exit_lbl);
+    let unmapped = asm.label_named("unmapped_instruction");
+    emit_pc_bsearch(&mut asm, r_pc, &sorted_pcs, &labels, unmapped);
+    asm.place(unmapped).expect("place unmapped instruction");
+    asm.trap(TRAP_UNMAPPED_PC);
 
     let mut em = SegEmitter {
         asm,
