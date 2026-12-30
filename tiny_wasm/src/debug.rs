@@ -1,4 +1,4 @@
-//! Single-step `execution_tape` debugger for all five `tiny-languages`!
+//! Single-step debugger for source languages and translated 68k tapes.
 //!
 //! Uses `Vm::spawn` -> `Vm::resume` -> `Turn::drive(1)` -> `Turn::finish` ->
 //! `TurnOutcome::Saved(ComputationId)` and `Vm::inspect(comp_id)` to pause at
@@ -8,11 +8,13 @@
 use execution_tape::disasm::disassemble;
 use execution_tape::host::ValueRef;
 use execution_tape::host_binding::BoundHost;
-use execution_tape::program::{Pc, Program};
+use execution_tape::program::{ConstId, Pc, Program};
 use execution_tape::source::SourceMap;
 use execution_tape::trace::{CodeLocation, SpanId, TraceLocation, TraceMask, TraceSink};
 use execution_tape::value::{FuncId, FuncRef, Value};
-use execution_tape::vm::{ComputationId, Limits, RunStatus, TurnOptions, TurnOutcome, Vm};
+use execution_tape::vm::{
+    ComputationId, DebugStop, GlobalValue, Limits, StepMode as Motion, TurnOptions, TurnOutcome, Vm,
+};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io;
@@ -69,6 +71,7 @@ pub struct DebugSnapshot {
     func_id: i32,
     pc: i32,
     source_line: u32,
+    guest_pc: Option<u32>,
     step_count: u64,
     output: String,
     value: String,
@@ -103,6 +106,12 @@ impl DebugSnapshot {
     #[wasm_bindgen(getter)]
     pub fn pc(&self) -> i32 {
         self.pc
+    }
+
+    /// Address of the current 68k instruction. Absent during dispatch and on source tapes.
+    #[wasm_bindgen(getter)]
+    pub fn guest_pc(&self) -> Option<u32> {
+        self.guest_pc
     }
 
     #[wasm_bindgen(getter)]
@@ -171,15 +180,51 @@ impl DebugSnapshot {
     }
 }
 
+type TapePc = (u32, u32);
+
+// Keep machine addresses separate from one-based source lines. A span may
+// cover many VM instructions. Break only at its entry, even on a self-loop.
+enum Positions {
+    Lines(HashMap<TapePc, u32>),
+    M68k(Arc<execution_tape::verifier::VerifiedProgram>),
+}
+
+pub(crate) fn is_mac(program: &Program) -> bool {
+    (0..program.const_pool.len()).any(|idx| {
+        program.const_bytes(ConstId(idx as u32)).ok() == Some(tiny_c::runtime::M68K_DEBUG)
+    })
+}
+
+pub(crate) fn guest_pc(
+    program: &execution_tape::verifier::VerifiedProgram,
+    key: TapePc,
+    entry_only: bool,
+) -> Option<u32> {
+    let info = program.function(FuncId(key.0))?.instruction_at(Pc(key.1))?;
+    if entry_only && !info.starts_span {
+        return None;
+    }
+    u32::try_from(info.span?.get() - 1).ok()
+}
+
+impl Positions {
+    fn at(&self, key: TapePc) -> Option<u32> {
+        match self {
+            Self::Lines(lines) => lines.get(&key).copied(),
+            Self::M68k(program) => guest_pc(program, key, false),
+        }
+    }
+}
+
 /// Interactive single-step debugger wrapping a live paused `execution_tape::Vm`.
 #[wasm_bindgen]
 pub struct DebugSession {
     vm: DebugVm,
     program: Program,
-    source_lines: HashMap<(u32, u32), u32>,
+    positions: Positions,
     saved: Option<ComputationId>,
     breakpoints: HashSet<(u32, u32)>,
-    line_breakpoints: HashSet<u32>,
+    position_breakpoints: HashSet<u32>,
     hit_breakpoint: bool,
     trace: DebugTrace,
     raw_disasm: String,
@@ -232,8 +277,17 @@ impl DebugSession {
 
     /// Toggle a source-line breakpoint (1-based line number). Returns `true` if now set.
     pub fn toggle_line_breakpoint(&mut self, line: u32) -> bool {
-        if !self.line_breakpoints.remove(&line) {
-            self.line_breakpoints.insert(line);
+        matches!(self.positions, Positions::Lines(_)) && self.toggle_position(line)
+    }
+
+    /// Toggle a breakpoint before a translated 68k instruction, by original address.
+    pub fn toggle_guest_breakpoint(&mut self, address: u32) -> bool {
+        matches!(self.positions, Positions::M68k(_)) && self.toggle_position(address)
+    }
+
+    fn toggle_position(&mut self, line: u32) -> bool {
+        if !self.position_breakpoints.remove(&line) {
+            self.position_breakpoints.insert(line);
             true
         } else {
             false
@@ -253,7 +307,7 @@ impl DebugSession {
     /// Remove all bytecode and source-line breakpoints in this debug session.
     pub fn clear_breakpoints(&mut self) {
         self.breakpoints.clear();
-        self.line_breakpoints.clear();
+        self.position_breakpoints.clear();
     }
 
     /// Execute **one** `execution_tape` VM instruction and pause again!
@@ -274,139 +328,24 @@ impl DebugSession {
         self.build_snapshot()
     }
 
-    /// Step forward until execution reaches a different mapped source line
-    /// (or hits a breakpoint, completes, or traps).
+    /// Advance to the next source line or 68k instruction, or one VM instruction on unmapped tapes.
     pub fn step_line(&mut self) -> DebugSnapshot {
-        self.hit_breakpoint = false;
-        let Some(comp_id) = self.saved.take() else {
-            return self.build_snapshot();
-        };
-        let (outcome, hit_bp) = match &mut self.vm {
-            DebugVm::Basic(vm) => drive_step_line(
-                vm,
-                comp_id,
-                &self.source_lines,
-                &self.breakpoints,
-                &self.line_breakpoints,
-                &mut self.trace,
-            ),
-            DebugVm::Forth(vm) => drive_step_line(
-                vm,
-                comp_id,
-                &self.source_lines,
-                &self.breakpoints,
-                &self.line_breakpoints,
-                &mut self.trace,
-            ),
-            DebugVm::Lisp(vm) => drive_step_line(
-                vm,
-                comp_id,
-                &self.source_lines,
-                &self.breakpoints,
-                &self.line_breakpoints,
-                &mut self.trace,
-            ),
-            DebugVm::Scheme(vm) => drive_step_line(
-                vm,
-                comp_id,
-                &self.source_lines,
-                &self.breakpoints,
-                &self.line_breakpoints,
-                &mut self.trace,
-            ),
-            DebugVm::Logo(vm) => drive_step_line(
-                vm,
-                comp_id,
-                &self.source_lines,
-                &self.breakpoints,
-                &self.line_breakpoints,
-                &mut self.trace,
-            ),
-            DebugVm::C(vm) => drive_step_line(
-                vm,
-                comp_id,
-                &self.source_lines,
-                &self.breakpoints,
-                &self.line_breakpoints,
-                &mut self.trace,
-            ),
-        };
-        self.hit_breakpoint = hit_bp;
-        self.apply_outcome(outcome);
-        self.build_snapshot()
+        self.run_step_mode(StepMode::Line)
     }
 
-    /// Step over function calls: advance to the next source line at or above the
-    /// current call-stack depth (or until a breakpoint, completion, or trap).
+    /// Advance to the next line in this activation or stop when it retires.
     pub fn step_over(&mut self) -> DebugSnapshot {
         self.run_step_mode(StepMode::Over)
     }
 
-    /// Step out of the current function call: run until the call-stack depth drops
-    /// below its current depth (or until a breakpoint, completion, or trap).
+    /// Run until this activation retires, including a tail call or unwind.
     pub fn step_out(&mut self) -> DebugSnapshot {
         self.run_step_mode(StepMode::Out)
     }
 
     /// Run until a bytecode or source-line breakpoint is hit, the program completes, or a trap occurs.
     pub fn continue_run(&mut self) -> DebugSnapshot {
-        self.hit_breakpoint = false;
-        let Some(comp_id) = self.saved.take() else {
-            return self.build_snapshot();
-        };
-        let (outcome, hit_bp) = match &mut self.vm {
-            DebugVm::Basic(vm) => drive_until_bp(
-                vm,
-                comp_id,
-                &self.source_lines,
-                &self.breakpoints,
-                &self.line_breakpoints,
-                &mut self.trace,
-            ),
-            DebugVm::Forth(vm) => drive_until_bp(
-                vm,
-                comp_id,
-                &self.source_lines,
-                &self.breakpoints,
-                &self.line_breakpoints,
-                &mut self.trace,
-            ),
-            DebugVm::Lisp(vm) => drive_until_bp(
-                vm,
-                comp_id,
-                &self.source_lines,
-                &self.breakpoints,
-                &self.line_breakpoints,
-                &mut self.trace,
-            ),
-            DebugVm::Scheme(vm) => drive_until_bp(
-                vm,
-                comp_id,
-                &self.source_lines,
-                &self.breakpoints,
-                &self.line_breakpoints,
-                &mut self.trace,
-            ),
-            DebugVm::Logo(vm) => drive_until_bp(
-                vm,
-                comp_id,
-                &self.source_lines,
-                &self.breakpoints,
-                &self.line_breakpoints,
-                &mut self.trace,
-            ),
-            DebugVm::C(vm) => drive_until_bp(
-                vm,
-                comp_id,
-                &self.source_lines,
-                &self.breakpoints,
-                &self.line_breakpoints,
-                &mut self.trace,
-            ),
-        };
-        self.hit_breakpoint = hit_bp;
-        self.apply_outcome(outcome);
-        self.build_snapshot()
+        self.run_step_mode(StepMode::Continue)
     }
 }
 
@@ -426,6 +365,12 @@ impl DebugSession {
             &execution_tape::verifier::VerifyConfig::default(),
         )
         .map_err(|e| format!("tape verification failed: {e:?}"))?;
+        let verified = Arc::new(verified);
+        let positions = if is_mac(verified.program()) {
+            Positions::M68k(Arc::clone(&verified))
+        } else {
+            Positions::Lines(HashMap::new())
+        };
         let program_out = verified.program().clone();
         let entry = tiny_c::runtime::find_entry_func(&program_out);
         let data_seg = tiny_c::runtime::extract_data_segment(&program_out);
@@ -440,9 +385,7 @@ impl DebugSession {
             .with_global_addrs(global_addrs);
         let host = crate::host_bundle::make_dynamic_host(state, js_init, js_dispatch)?;
         let mut vm = Vm::new(host, limits);
-        let unit = vm
-            .install(Arc::new(verified))
-            .map_err(|e| format!("{e:?}"))?;
+        let unit = vm.install(verified).map_err(|e| format!("{e:?}"))?;
         let comp_id = vm
             .spawn(FuncRef::new(unit, entry), Vec::new())
             .map_err(|e| format!("{e:?}"))?;
@@ -451,10 +394,10 @@ impl DebugSession {
         Ok(Self {
             vm: DebugVm::C(vm),
             program: program_out,
-            source_lines: HashMap::new(),
+            positions,
             saved: Some(comp_id),
             breakpoints: HashSet::new(),
-            line_breakpoints: HashSet::new(),
+            position_breakpoints: HashSet::new(),
             hit_breakpoint: false,
             trace: DebugTrace::default(),
             raw_disasm,
@@ -622,10 +565,10 @@ impl DebugSession {
         Ok(Self {
             vm,
             program,
-            source_lines,
+            positions: Positions::Lines(source_lines),
             saved: Some(comp_id),
             breakpoints: HashSet::new(),
-            line_breakpoints: HashSet::new(),
+            position_breakpoints: HashSet::new(),
             hit_breakpoint: false,
             trace: DebugTrace::default(),
             raw_disasm,
@@ -644,54 +587,54 @@ impl DebugSession {
                 vm,
                 comp_id,
                 mode,
-                &self.source_lines,
+                &self.positions,
                 &self.breakpoints,
-                &self.line_breakpoints,
+                &self.position_breakpoints,
                 &mut self.trace,
             ),
             DebugVm::Forth(vm) => drive_step_mode(
                 vm,
                 comp_id,
                 mode,
-                &self.source_lines,
+                &self.positions,
                 &self.breakpoints,
-                &self.line_breakpoints,
+                &self.position_breakpoints,
                 &mut self.trace,
             ),
             DebugVm::Lisp(vm) => drive_step_mode(
                 vm,
                 comp_id,
                 mode,
-                &self.source_lines,
+                &self.positions,
                 &self.breakpoints,
-                &self.line_breakpoints,
+                &self.position_breakpoints,
                 &mut self.trace,
             ),
             DebugVm::Scheme(vm) => drive_step_mode(
                 vm,
                 comp_id,
                 mode,
-                &self.source_lines,
+                &self.positions,
                 &self.breakpoints,
-                &self.line_breakpoints,
+                &self.position_breakpoints,
                 &mut self.trace,
             ),
             DebugVm::Logo(vm) => drive_step_mode(
                 vm,
                 comp_id,
                 mode,
-                &self.source_lines,
+                &self.positions,
                 &self.breakpoints,
-                &self.line_breakpoints,
+                &self.position_breakpoints,
                 &mut self.trace,
             ),
             DebugVm::C(vm) => drive_step_mode(
                 vm,
                 comp_id,
                 mode,
-                &self.source_lines,
+                &self.positions,
                 &self.breakpoints,
-                &self.line_breakpoints,
+                &self.position_breakpoints,
                 &mut self.trace,
             ),
         };
@@ -719,7 +662,7 @@ impl DebugSession {
     }
 
     fn build_snapshot(&self) -> DebugSnapshot {
-        let (func_id, pc, frames, registers) = if let Some(id) = self.saved {
+        let (func_id, pc, frames, mut registers) = if let Some(id) = self.saved {
             match &self.vm {
                 DebugVm::Basic(vm) => inspect_vm(vm, id, &self.program),
                 DebugVm::Forth(vm) => inspect_vm(vm, id, &self.program),
@@ -732,13 +675,19 @@ impl DebugSession {
             (-1, -1, String::new(), String::new())
         };
 
-        let source_line = if func_id >= 0 && pc >= 0 {
-            self.source_lines
-                .get(&(func_id as u32, pc as u32))
-                .copied()
-                .unwrap_or(0)
-        } else {
-            0
+        let position = self
+            .saved
+            .and_then(|_| self.positions.at((func_id as u32, pc as u32)));
+        let (source_line, guest_pc) = match self.positions {
+            Positions::Lines(_) => (position.unwrap_or(0), None),
+            Positions::M68k(_) => {
+                if let (Some(id), DebugVm::C(vm)) = (self.saved, &self.vm) {
+                    let mut machine = machine_registers(vm, id, position);
+                    machine.push_str(&registers);
+                    registers = machine;
+                }
+                (0, position)
+            }
         };
 
         let (output, svg, lang_state) = inspect_host_state(&self.vm);
@@ -761,6 +710,7 @@ impl DebugSession {
             func_id,
             pc,
             source_line,
+            guest_pc,
             step_count: self.trace.count,
             output,
             value: self.final_value.clone(),
@@ -794,6 +744,8 @@ fn drive_one<H: execution_tape::host::Host>(
 
 #[derive(Clone, Copy)]
 enum StepMode {
+    Continue,
+    Line,
     Over,
     Out,
 }
@@ -802,9 +754,9 @@ fn drive_step_mode<H: execution_tape::host::Host>(
     vm: &mut Vm<H>,
     comp_id: ComputationId,
     mode: StepMode,
-    source_lines: &HashMap<(u32, u32), u32>,
+    positions: &Positions,
     breakpoints: &HashSet<(u32, u32)>,
-    line_breakpoints: &HashSet<u32>,
+    position_breakpoints: &HashSet<u32>,
     trace: &mut DebugTrace,
 ) -> (Result<TurnOutcome, String>, bool) {
     let opts = TurnOptions::default().trace(TraceMask::INSTR, trace);
@@ -813,202 +765,98 @@ fn drive_step_mode<H: execution_tape::host::Host>(
         Err(e) => return (Err(format!("{e:?}")), false),
     };
 
-    let (start_depth, start_line) = {
-        let insp = turn.inspect();
-        let frames: Vec<_> = insp.frames().collect();
-        let depth = frames.len();
-        let line = frames
-            .first()
-            .and_then(|f| {
-                source_lines
-                    .get(&(f.location.func.0, f.location.pc.0))
-                    .copied()
-            })
-            .unwrap_or(0);
-        (depth, line)
+    let origin = turn.inspect().frames().next().expect("paused frame");
+    let start = positions.at((origin.location.func.0, origin.location.pc.0));
+    let mut previous = start;
+    let motion = match mode {
+        StepMode::Over => Motion::Over(origin.activation.clone()),
+        StepMode::Out => Motion::Out(origin.activation.clone()),
+        StepMode::Line if matches!(positions, Positions::Lines(lines) if lines.is_empty()) => {
+            Motion::Into
+        }
+        StepMode::Line | StepMode::Continue => Motion::Continue,
     };
-    let mut last_line = start_line;
     let mut hit_bp = false;
-
-    for _ in 0..DEBUG_FUEL {
-        match turn.drive(1) {
-            Ok(RunStatus::Complete) => break,
-            Ok(_) => {
-                let (cur_depth, loc) = {
-                    let insp = turn.inspect();
-                    let frames: Vec<_> = insp.frames().collect();
-                    let top = frames.first().map(|f| (f.location.func.0, f.location.pc.0));
-                    (frames.len(), top)
+    while turn.work().instructions < DEBUG_FUEL {
+        let remaining = DEBUG_FUEL - turn.work().instructions;
+        let stop = if matches!(mode, StepMode::Continue)
+            && breakpoints.is_empty()
+            && position_breakpoints.is_empty()
+        {
+            turn.drive(remaining).map(DebugStop::Status)
+        } else {
+            turn.drive_until(remaining, &motion, |loc| {
+                let key = (loc.func.0, loc.pc.0);
+                let (current, entered) = match positions {
+                    Positions::Lines(lines) => {
+                        let line = lines.get(&key).copied();
+                        (line, line != previous)
+                    }
+                    Positions::M68k(program) => (guest_pc(program, key, true), true),
                 };
-                if let Some(loc) = loc {
-                    let cur_line = source_lines.get(&loc).copied().unwrap_or(0);
-                    if breakpoints.contains(&loc) {
-                        hit_bp = true;
-                        break;
-                    }
-                    if cur_line > 0 && cur_line != last_line && line_breakpoints.contains(&cur_line)
-                    {
-                        hit_bp = true;
-                        break;
-                    }
-                    match mode {
-                        StepMode::Over => {
-                            if cur_depth <= start_depth
-                                && ((cur_line > 0 && cur_line != start_line)
-                                    || (start_line == 0 && cur_depth <= start_depth))
-                            {
-                                break;
-                            }
-                        }
-                        StepMode::Out => {
-                            if cur_depth < start_depth {
-                                break;
-                            }
-                        }
-                    }
-                    last_line = cur_line;
-                }
-            }
-            Err(trap) => return (Ok(TurnOutcome::Trapped(trap)), false),
-        }
-    }
-
-    let res = turn
-        .finish()
-        .map_err(|_| "failed to save paused debug computation".to_string());
-    (res, hit_bp)
-}
-
-fn drive_step_line<H: execution_tape::host::Host>(
-    vm: &mut Vm<H>,
-    comp_id: ComputationId,
-    source_lines: &HashMap<(u32, u32), u32>,
-    breakpoints: &HashSet<(u32, u32)>,
-    line_breakpoints: &HashSet<u32>,
-    trace: &mut DebugTrace,
-) -> (Result<TurnOutcome, String>, bool) {
-    let opts = TurnOptions::default().trace(TraceMask::INSTR, trace);
-    let mut turn = match vm.resume(comp_id, opts) {
-        Ok(t) => t,
-        Err(e) => return (Err(format!("{e:?}")), false),
-    };
-
-    let start_line = turn
-        .inspect()
-        .frames()
-        .next()
-        .and_then(|f| {
-            source_lines
-                .get(&(f.location.func.0, f.location.pc.0))
-                .copied()
-        })
-        .unwrap_or(0);
-
-    let mut hit_bp = false;
-    for _ in 0..DEBUG_FUEL {
-        match turn.drive(1) {
-            Ok(RunStatus::Complete) => break,
-            Ok(_) => {
-                let paused_at = turn
-                    .inspect()
-                    .frames()
-                    .next()
-                    .map(|f| (f.location.func.0, f.location.pc.0));
-                if let Some(loc) = paused_at {
-                    let cur_line = source_lines.get(&loc).copied().unwrap_or(0);
-                    if breakpoints.contains(&loc) {
-                        hit_bp = true;
-                        break;
-                    }
-                    if cur_line > 0 && cur_line != start_line {
-                        if line_breakpoints.contains(&cur_line) {
-                            hit_bp = true;
-                        }
-                        break;
-                    }
-                }
-            }
-            Err(trap) => return (Ok(TurnOutcome::Trapped(trap)), false),
-        }
-    }
-
-    let res = turn
-        .finish()
-        .map_err(|_| "failed to save paused debug computation".to_string());
-    (res, hit_bp)
-}
-
-fn drive_until_bp<H: execution_tape::host::Host>(
-    vm: &mut Vm<H>,
-    comp_id: ComputationId,
-    source_lines: &HashMap<(u32, u32), u32>,
-    breakpoints: &HashSet<(u32, u32)>,
-    line_breakpoints: &HashSet<u32>,
-    trace: &mut DebugTrace,
-) -> (Result<TurnOutcome, String>, bool) {
-    let opts = TurnOptions::default().trace(TraceMask::INSTR, trace);
-    let mut turn = match vm.resume(comp_id, opts) {
-        Ok(t) => t,
-        Err(e) => return (Err(format!("{e:?}")), false),
-    };
-
-    if breakpoints.is_empty() && line_breakpoints.is_empty() {
-        return match turn.drive(DEBUG_FUEL) {
-            Ok(_) => (
-                turn.finish()
-                    .map_err(|_| "failed to save paused debug computation".to_string()),
-                false,
-            ),
-            Err(trap) => (Ok(TurnOutcome::Trapped(trap)), false),
+                hit_bp = breakpoints.contains(&key)
+                    || (entered && current.is_some_and(|p| position_breakpoints.contains(&p)));
+                previous = current;
+                hit_bp
+                    || (matches!(mode, StepMode::Line)
+                        && current.is_some()
+                        && (current != start || matches!(positions, Positions::M68k(_))))
+            })
         };
-    }
-
-    let mut last_line = turn
-        .inspect()
-        .frames()
-        .next()
-        .and_then(|f| {
-            source_lines
-                .get(&(f.location.func.0, f.location.pc.0))
-                .copied()
-        })
-        .unwrap_or(0);
-
-    let mut hit_bp = false;
-    for _ in 0..DEBUG_FUEL {
-        match turn.drive(1) {
-            Ok(RunStatus::Complete) => break,
-            Ok(_) => {
-                let paused_at = turn
-                    .inspect()
-                    .frames()
-                    .next()
-                    .map(|f| (f.location.func.0, f.location.pc.0));
-                if let Some(loc) = paused_at {
-                    let cur_line = source_lines.get(&loc).copied().unwrap_or(0);
-                    if breakpoints.contains(&loc) {
-                        hit_bp = true;
-                        break;
-                    }
-                    // Trigger a source-line breakpoint only when entering that line
-                    // (so clicking Continue while paused on a line breakpoint runs past it
-                    // and pauses again the next time the loop re-enters that line!)
-                    if cur_line > 0 && cur_line != last_line && line_breakpoints.contains(&cur_line)
-                    {
-                        hit_bp = true;
-                        break;
-                    }
-                    last_line = cur_line;
-                }
+        match stop {
+            // Skip instructions on the same line only while the original frame still exists.
+            Ok(DebugStop::Step(_))
+                if matches!(mode, StepMode::Over)
+                    && start.is_some()
+                    && (previous.is_none()
+                        || (matches!(positions, Positions::Lines(_)) && previous == start))
+                    && turn
+                        .inspect()
+                        .frames()
+                        .next()
+                        .is_some_and(|f| f.activation == origin.activation) =>
+            {
+                continue;
             }
+            Ok(_) => break,
             Err(trap) => return (Ok(TurnOutcome::Trapped(trap)), false),
         }
     }
-
     let res = turn
         .finish()
         .map_err(|_| "failed to save paused debug computation".to_string());
     (res, hit_bp)
+}
+
+fn machine_registers(vm: &CDebugVm, id: ComputationId, pc: Option<u32>) -> String {
+    const NAMES: [&str; 22] = [
+        "D0", "D1", "D2", "D3", "D4", "D5", "D6", "D7", "A0", "A1", "A2", "A3", "A4", "A5", "A6",
+        "A7", "X", "N", "Z", "V", "C", "NEXT_PC",
+    ];
+    let mut text = String::new();
+    let Ok(view) = vm.inspect(id) else {
+        return text;
+    };
+    let Some(frame) = view.frames().next() else {
+        return text;
+    };
+    if let Some(pc) = pc {
+        let _ = writeln!(text, "68k PC = 0x{pc:08X}");
+    }
+    for (index, name) in NAMES.iter().enumerate() {
+        match view.global(frame.location.unit, index as u32) {
+            GlobalValue::Set(Value::I64(value)) => {
+                let _ = writeln!(text, "{name} = 0x{:08X}", *value as u32);
+            }
+            GlobalValue::Unset => {
+                let _ = writeln!(text, "{name} = unset");
+            }
+            _ => {
+                let _ = writeln!(text, "{name} = unavailable");
+            }
+        }
+    }
+    text
 }
 
 fn inspect_vm<H: execution_tape::host::Host>(
@@ -1019,15 +867,14 @@ fn inspect_vm<H: execution_tape::host::Host>(
     let Ok(mut insp) = vm.inspect(id) else {
         return (-1, -1, String::new(), String::new());
     };
-    let paused: Vec<_> = insp.frames().collect();
-    let Some(top) = paused.first() else {
+    let Some(top) = insp.frames().next() else {
         return (-1, -1, String::new(), String::new());
     };
     let func_id = top.location.func.0 as i32;
     let pc = top.location.pc.0 as i32;
 
     let mut frames_txt = String::new();
-    for (idx, frame) in paused.iter().enumerate() {
+    for (idx, frame) in insp.frames().enumerate() {
         let fid = frame.location.func.0;
         let fname = program.function_name(frame.location.func).unwrap_or("anon");
         let marker = if idx == 0 { "▶" } else { " " };
@@ -1179,6 +1026,75 @@ fn annotate_disasm(raw: &str, hits: &HashMap<(u32, u32), u64>) -> String {
 mod tests {
     use super::*;
     use crate::example_source;
+
+    fn translated(code: &[u8]) -> DebugSession {
+        use tiny_m68k::translator::{CodeSegment, Mac68kImage, translate_image};
+        let img = Mac68kImage {
+            name: "test68k".into(),
+            entry_point: 0x10000,
+            a5_addr: 0x20000,
+            below_a5: 0x100,
+            a5_above: vec![0u8; 0x40],
+            segments: vec![CodeSegment {
+                id: 1,
+                name: "CODE_1".into(),
+                base: 0x10000,
+                bytes: code.to_vec(),
+            }],
+            jt_targets: vec![],
+            glue_wrappers: HashMap::new(),
+            named_addrs: HashMap::new(),
+        };
+        let tr = translate_image(&img).expect("translate succeeds");
+
+        DebugSession::create_from_tape(&tr.program.encode()).unwrap()
+    }
+
+    #[test]
+    fn translated_registers_and_guest_breakpoints() {
+        // MOVEQ #42,D0; MOVEQ #1,D1; RTS
+        let mut dbg = translated(&[0x70, 42, 0x72, 1, 0x4e, 0x75]);
+        assert!(dbg.snapshot().registers().contains("D0 = unset"));
+        assert_eq!(dbg.snapshot().guest_pc(), None);
+        assert!(!dbg.toggle_line_breakpoint(0x10000));
+        assert!(dbg.toggle_guest_breakpoint(0x10000));
+        let at_entry = dbg.continue_run();
+        assert!(at_entry.hit_breakpoint());
+        assert_eq!(at_entry.guest_pc(), Some(0x10000));
+        assert_eq!(at_entry.source_line(), 0);
+        assert!(at_entry.registers().contains("A7 = 0x000FFF00"));
+        let inside = dbg.step_instruction();
+        assert_eq!(inside.guest_pc(), Some(0x10000));
+        let next = dbg.step_line();
+        assert!(!next.hit_breakpoint());
+        assert_eq!(next.guest_pc(), Some(0x10002));
+        assert!(next.registers().contains("D0 = 0x0000002A"));
+        assert!(dbg.toggle_guest_breakpoint(0x10004));
+        let ret = dbg.continue_run();
+        assert_eq!(ret.guest_pc(), Some(0x10004));
+        assert!(ret.hit_breakpoint());
+        assert!(ret.registers().contains("D1 = 0x00000001"));
+        assert_eq!(dbg.continue_run().value(), "exit 42");
+    }
+
+    #[test]
+    fn self_branch_reenters_the_same_guest_breakpoint() {
+        let mut dbg = translated(&[0x60, 0xfe]); // BRA.S -2
+        assert!(dbg.toggle_guest_breakpoint(0x10000));
+        let first = dbg.continue_run();
+        assert!(first.hit_breakpoint());
+        let next = dbg.continue_run();
+        assert!(next.hit_breakpoint());
+        assert_eq!(next.guest_pc(), Some(0x10000));
+        assert!(next.step_count() > first.step_count());
+        dbg.clear_breakpoints();
+        let over = dbg.step_over();
+        assert_eq!(over.guest_pc(), Some(0x10000));
+        assert_eq!(
+            over.step_count() - next.step_count(),
+            next.step_count() - first.step_count()
+        );
+    }
 
     #[test]
     fn single_step_basic_and_forth_to_completion() {

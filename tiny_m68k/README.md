@@ -21,3 +21,30 @@ differ from the current guest PC.
 
 Run `cargo test -p tiny_m68k` to exercise the wire round trip, stack operations,
 traps and memory bounds.
+
+## Browser debugger
+
+This debugger uses Tape wire 0.7. Rebuild tapes from their inputs with the
+pinned translator before loading them. Use `feat/mac-dispatch` to produce
+wire 0.6 tapes for the earlier VM.
+
+Load a freshly translated tape in Debug. **Step Line** advances one 68k
+instruction and **Step Instruction** advances one Tape instruction. The
+register panel shows the 68k PC, registers, flags and dispatch target.
+Step Over and Step Out follow Tape activations, which can represent chunks
+of translated code rather than complete 68k subroutines.
+
+To set an address breakpoint through the JavaScript API, use a mapped address
+from your program. For example, on a tape whose first segment starts at
+`0x10000` and needs no external host calls you can run
+
+```js
+const session = DebugSession.from_tape(bytes)
+session.toggle_guest_breakpoint(0x10000)
+const paused = session.continue_run()
+console.log(paused.guest_pc, paused.registers)
+```
+
+A breakpoint fires on entry to the translated instruction, including a loop
+back to itself. `guest_pc` is absent during synthetic dispatch.
+`source_line` stays zero on machine code.
