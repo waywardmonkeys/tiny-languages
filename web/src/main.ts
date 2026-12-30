@@ -1,7 +1,7 @@
 import { App, mountApp, mumuElement } from 'mumulib'
 import TinyRepl from './tiny-repl.sfc.html'
 import type { DebugViewState, ExampleOption, FramebufferViewState, HighlightSpan, ThemeId, TranscriptEntry } from './types'
-import init, { DebugSession, DebugSnapshot, Repl, TapeHostContext, TapeSession, example_source, highlight_source, inspect_tape_summary, run_tape_with_host } from './pkg/tiny_wasm.js'
+import init, { DebugSession, DebugSnapshot, Repl, TapeHostCatalog, TapeHostContext, TapeSession, example_source, highlight_source, inspect_tape_summary, run_tape_with_host } from './pkg/tiny_wasm.js'
 import './style.css'
 
 customElements.define('tiny-repl', mumuElement(TinyRepl))
@@ -123,11 +123,23 @@ interface HostBundle {
   description?: string
   display?: HostDisplaySpec
   init?: (ctx: TapeHostContext) => void
+  signatures?: Record<string, { args: number; results: 0 | 1 }>
   functions?: Record<string, (ctx: TapeHostContext, ...args: number[]) => number | void>
   fallback?: (ctx: TapeHostContext, symbol: string, args: number[]) => number | undefined
 }
 
+interface ImportIssue {
+  symbol: string
+  kind: string
+  expected: string
+  sites: number
+  function?: number
+  pc?: number
+  guestPC?: number
+}
+
 interface TinyVMHandle {
+  checkImports(bytes: Uint8Array): ImportIssue[]
   readonly running: boolean
   readonly frame: number
   readonly instrs: number
@@ -174,6 +186,7 @@ interface TinyVMHandle {
 }
 
 interface ActiveHost {
+  catalog(): TapeHostCatalog
   name: string
   fnCount: number
   display?: HostDisplaySpec
@@ -422,6 +435,17 @@ class ReplApp extends App<AppState> {
       writeU8(addr + 3, val & 0xff)
     }
     const api: TinyVMHandle = {
+      checkImports(bytes) {
+        const catalog = self.#activeHost?.catalog() ?? new TapeHostCatalog(false)
+        try {
+          return catalog.check(bytes).map(issue => {
+            try {
+              return { symbol: issue.symbol, kind: issue.kind, expected: issue.expected,
+                sites: issue.sites, function: issue.function, pc: issue.pc, guestPC: issue.guest_pc }
+            } finally { issue.free() }
+          })
+        } finally { catalog.free() }
+      },
       get running() { return self.#liveTape !== null && !self.#liveTape.done },
       get frame() { return self.#aiFrame },
       get instrs() { return self.#liveTape ? Number(self.#liveTape.instrs) : 0 },
@@ -689,12 +713,25 @@ class ReplApp extends App<AppState> {
         throw new Error('host module must export `functions: { ... }` or `fallback(ctx, symbol, args)`')
       }
       const name = bundle.name?.trim() || filename.replace(/\.(m?js)$/, '')
+      const declarations = fnNames.map(key => {
+        const sig = bundle.signatures?.[key]
+        if (sig !== undefined && (!Number.isInteger(sig.args) || sig.args < 0 ||
+            sig.args > 65535 || (sig.results !== 0 && sig.results !== 1))) {
+          throw new Error(`Invalid host signature for ${key}`)
+        }
+        return { key, args: sig?.args, returnsValue: sig?.results === 1 }
+      })
+      const catalog = () => {
+        const result = new TapeHostCatalog(Boolean(fallback))
+        for (const { key, args, returnsValue } of declarations) result.declare(key, args, returnsValue)
+        return result
+      }
       const dispatch = (
         ctx: TapeHostContext,
         symbol: string,
         args: number[],
       ): number | undefined => {
-        const direct = fns[symbol]
+        const direct = Object.hasOwn(fns, symbol) ? fns[symbol] : undefined
         if (typeof direct === 'function') {
           const r = direct(ctx, ...args)
           return typeof r === 'number' ? r : 0
@@ -702,7 +739,8 @@ class ReplApp extends App<AppState> {
         // Also match stripped arity suffix (e.g. `softworks_mul16#2` -> `softworks_mul16`)
         const hashIdx = symbol.indexOf('#')
         if (hashIdx > 0) {
-          const base = fns[symbol.slice(0, hashIdx)]
+          const key = symbol.slice(0, hashIdx)
+          const base = Object.hasOwn(fns, key) ? fns[key] : undefined
           if (typeof base === 'function') {
             const r = base(ctx, ...args)
             return typeof r === 'number' ? r : 0
@@ -713,7 +751,7 @@ class ReplApp extends App<AppState> {
         }
         return undefined
       }
-      this.#activeHost = { name, fnCount: fnNames.length, display: bundle.display, init: initFn, dispatch }
+      this.#activeHost = { name, catalog, fnCount: fnNames.length, display: bundle.display, init: initFn, dispatch }
       this.update({
         hostName: name,
         status: `Loaded host "${name}" (${fnNames.length} functions${fallback ? ' + fallback' : ''})`,
@@ -886,7 +924,7 @@ class ReplApp extends App<AppState> {
     // requestAnimationFrame TapeSession so the canvas paints & accepts live mouse input!
     if (host?.display) {
       try {
-        const session = new TapeSession(bytes, host.init, host.dispatch)
+        const session = new TapeSession(bytes, host.init, host.dispatch, host.catalog())
         this.#liveTape = session
         this.#liveTapeName = name
         this.#liveTapeEntryKey = String(this.#nextKey++)
@@ -899,7 +937,7 @@ class ReplApp extends App<AppState> {
 
     // Otherwise run synchronously to completion/trap (and still blit any framebuffer declared in init!).
     const t0 = performance.now()
-    const outcome = run_tape_with_host(bytes, host?.init, host?.dispatch)
+    const outcome = run_tape_with_host(bytes, host?.init, host?.dispatch, host?.catalog() ?? new TapeHostCatalog(false))
     const elapsedMs = performance.now() - t0
     const instrs = Number(outcome.instrs)
     const disasm = outcome.disasm
@@ -953,7 +991,7 @@ class ReplApp extends App<AppState> {
     this.#clearLiveTape()
     try {
       const host = this.#activeHost
-      const session = DebugSession.from_tape_with_host(bytes, host?.init, host?.dispatch)
+      const session = DebugSession.from_tape_with_host(bytes, host?.init, host?.dispatch, host?.catalog() ?? new TapeHostCatalog(false))
       this.#debugSession = session
       this.#debugTitle = host ? `debug tape: ${name} · host: ${host.name}` : `debug tape: ${name}`
       this.#debugSource = ''

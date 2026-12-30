@@ -278,6 +278,7 @@ impl TapeSession {
         bytes: &[u8],
         js_init: Option<js_sys::Function>,
         js_dispatch: Option<js_sys::Function>,
+        catalog: Option<crate::TapeHostCatalog>,
     ) -> Result<Self, JsValue> {
         let program = Program::decode(bytes)
             .map_err(|e| JsValue::from_str(&format!("tape decode error: {e:?}")))?;
@@ -286,6 +287,10 @@ impl TapeSession {
             &execution_tape::verifier::VerifyConfig::default(),
         )
         .map_err(|e| JsValue::from_str(&format!("tape verification failed: {e:?}")))?;
+        if let Some(host) = catalog {
+            host.validate(&verified)
+                .map_err(|e| JsValue::from_str(&e))?;
+        }
         let program_out = verified.program();
         let data_seg = extract_data_segment(program_out);
         let global_addrs = extract_global_addrs(program_out);

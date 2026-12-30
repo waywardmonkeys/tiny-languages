@@ -13,6 +13,8 @@ use wasm_bindgen::prelude::*;
 pub mod debug;
 pub mod highlight;
 pub mod host_bundle;
+pub mod preflight;
+use preflight::TapeHostCatalog;
 
 const REPL_FUEL: u64 = 10_000_000;
 
@@ -340,7 +342,7 @@ impl Repl {
 /// instruction count, and any runtime trap (such as `HostCallFailed` on an unbound external).
 #[wasm_bindgen]
 pub fn run_tape(bytes: &[u8]) -> EvalOutcome {
-    run_tape_with_host(bytes, None, None)
+    run_tape_with_host(bytes, None, None, None)
 }
 
 /// Decode, verify, and execute a standalone `.tape` binary with an optional
@@ -350,6 +352,7 @@ pub fn run_tape_with_host(
     bytes: &[u8],
     js_init: Option<js_sys::Function>,
     js_dispatch: Option<js_sys::Function>,
+    catalog: Option<TapeHostCatalog>,
 ) -> EvalOutcome {
     let program = match Program::decode(bytes) {
         Ok(p) => p,
@@ -362,6 +365,11 @@ pub fn run_tape_with_host(
         Ok(v) => v,
         Err(e) => return EvalOutcome::err(format!("tape verification failed: {e:?}")),
     };
+    if let Some(host) = catalog
+        && let Err(e) = host.validate(&verified)
+    {
+        return EvalOutcome::err(e);
+    }
     let program_out = verified.program().clone();
     let entry = tiny_c::runtime::find_entry_func(&program_out);
     let data_seg = tiny_c::runtime::extract_data_segment(&program_out);

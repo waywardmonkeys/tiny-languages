@@ -245,7 +245,7 @@ impl DebugSession {
     /// Decode and verify a raw `execution_tape` binary (`.tape`) and pause
     /// before its entry function's very first instruction!
     pub fn from_tape(bytes: &[u8]) -> Result<Self, JsValue> {
-        Self::create_from_tape_with_host(bytes, None, None).map_err(|e| JsValue::from_str(&e))
+        Self::create_from_tape_with_host(bytes, None, None, None).map_err(|e| JsValue::from_str(&e))
     }
 
     /// Decode and verify a `.tape` binary with a pluggable JS host bundle
@@ -254,8 +254,9 @@ impl DebugSession {
         bytes: &[u8],
         js_init: Option<js_sys::Function>,
         js_dispatch: Option<js_sys::Function>,
+        catalog: Option<crate::TapeHostCatalog>,
     ) -> Result<Self, JsValue> {
-        Self::create_from_tape_with_host(bytes, js_init, js_dispatch)
+        Self::create_from_tape_with_host(bytes, js_init, js_dispatch, catalog)
             .map_err(|e| JsValue::from_str(&e))
     }
 
@@ -351,13 +352,14 @@ impl DebugSession {
 
 impl DebugSession {
     pub fn create_from_tape(bytes: &[u8]) -> Result<Self, String> {
-        Self::create_from_tape_with_host(bytes, None, None)
+        Self::create_from_tape_with_host(bytes, None, None, None)
     }
 
     pub fn create_from_tape_with_host(
         bytes: &[u8],
         js_init: Option<js_sys::Function>,
         js_dispatch: Option<js_sys::Function>,
+        catalog: Option<crate::TapeHostCatalog>,
     ) -> Result<Self, String> {
         let program = Program::decode(bytes).map_err(|e| format!("tape decode error: {e:?}"))?;
         let verified = execution_tape::verifier::verify_program_owned(
@@ -365,6 +367,9 @@ impl DebugSession {
             &execution_tape::verifier::VerifyConfig::default(),
         )
         .map_err(|e| format!("tape verification failed: {e:?}"))?;
+        if let Some(host) = catalog {
+            host.validate(&verified)?;
+        }
         let verified = Arc::new(verified);
         let positions = if is_mac(verified.program()) {
             Positions::M68k(Arc::clone(&verified))
@@ -1027,7 +1032,7 @@ mod tests {
     use super::*;
     use crate::example_source;
 
-    fn translated(code: &[u8]) -> DebugSession {
+    fn tape(code: &[u8]) -> Vec<u8> {
         use tiny_m68k::translator::{CodeSegment, Mac68kImage, translate_image};
         let img = Mac68kImage {
             name: "test68k".into(),
@@ -1047,7 +1052,38 @@ mod tests {
         };
         let tr = translate_image(&img).expect("translate succeeds");
 
-        DebugSession::create_from_tape(&tr.program.encode()).unwrap()
+        tr.program.encode()
+    }
+
+    fn translated(code: &[u8]) -> DebugSession {
+        DebugSession::create_from_tape(&tape(code)).unwrap()
+    }
+
+    #[test]
+    fn preflight_reports_the_original_mac_instruction_without_running_it() {
+        let bytes = tape(&[0xa8, 0xfe, 0xa8, 0xfe, 0x4e, 0x75]);
+        let mut host = crate::TapeHostCatalog::new(false);
+        let issues = host.check(&bytes).unwrap();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].kind, "missing");
+        assert_eq!(issues[0].symbol, "Mac_InitFonts");
+        assert_eq!(issues[0].sites, 2);
+        assert_eq!(issues[0].guest_pc, Some(0x10000));
+        let fallback = crate::TapeHostCatalog::new(true);
+        assert_eq!(fallback.check(&bytes).unwrap()[0].kind, "deferred");
+        host.declare("Mac_InitFonts".into(), None, false);
+        assert_eq!(host.check(&bytes).unwrap()[0].kind, "untyped");
+        host.declare("Mac_InitFonts".into(), Some(3), true);
+        assert_eq!(host.check(&bytes).unwrap()[0].kind, "signature");
+        host.declare("Mac_InitFonts".into(), Some(4), true);
+        assert!(host.check(&bytes).unwrap().is_empty());
+        let result = DebugSession::create_from_tape_with_host(
+            &bytes,
+            None,
+            None,
+            Some(crate::TapeHostCatalog::default()),
+        );
+        assert!(result.err().unwrap().contains("68k 0x00010000"));
     }
 
     #[test]

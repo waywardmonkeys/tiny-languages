@@ -48,3 +48,18 @@ console.log(paused.guest_pc, paused.registers)
 A breakpoint fires on entry to the translated instruction, including a loop
 back to itself. `guest_pc` is absent during synthetic dispatch.
 `source_line` stays zero on machine code.
+
+## Checking a host bundle
+
+The web app checks reachable imports before invoking the host initializer.
+A bundle can declare integer signatures alongside its functions, for example
+`signatures: { Mac_InitFonts: { args: 4, results: 1 } }`. The context parameter
+is implicit. Exact names take precedence over names without a `#` suffix.
+Existing JS functions without declarations and fallback handlers still run.
+
+Use `window.tinyVM.checkImports(bytes)` for a report without running the tape.
+Each entry includes a symbol, expected signature, use count and first location
+when available. Missing and incompatible imports block startup if used.
+An untyped function or deferred fallback still needs runtime checking.
+Rust callers of the host-aware WASM entry points can pass `None` for the new
+last argument to retain late binding.
