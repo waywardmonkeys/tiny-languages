@@ -1,4 +1,4 @@
-use execution_tape::vm::{Limits, Trap};
+use execution_tape::vm::{Limits, Trap, Vm};
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
@@ -120,4 +120,97 @@ fn unmapped_jumps_neither_finish_nor_spin() {
         run_m68k_bytes(&[0x70, 42, 0x20, 0x7c, 0, 0, 0, 0, 0x4e, 0xd0]).unwrap(),
         42
     );
+}
+
+#[test]
+fn big_endian_imports_check_a_whole_range_and_zero_extend() {
+    use execution_tape::{
+        asm::{FunctionSig, ProgramBuilder, Reg},
+        host::HostSig,
+        program::ValueType::I64,
+        trace::TraceMask,
+        value::{FuncRef, Value},
+    };
+    for (width, store, load) in [
+        (2, "m68k.store16be", "m68k.load16be"),
+        (4, "m68k.store32be", "m68k.load32be"),
+    ] {
+        let mut b = ProgramBuilder::new();
+        let put = b.host_sig_for(
+            store,
+            HostSig {
+                args: vec![I64, I64],
+                rets: vec![],
+            },
+        );
+        let get = b.host_sig_for(
+            load,
+            HostSig {
+                args: vec![I64],
+                rets: vec![I64],
+            },
+        );
+        let entry = b
+            .declare_function(FunctionSig {
+                arg_types: vec![I64, I64],
+                ret_types: vec![I64],
+            })
+            .unwrap();
+        let mut a = b.function_asm(entry).unwrap();
+        a.host_call_sig_id(Reg::EFFECT, put, Reg::EFFECT, &[Reg(1), Reg(2)], &[])
+            .host_call_sig_id(Reg::EFFECT, get, Reg::EFFECT, &[Reg(1)], &[Reg(2)])
+            .ret(Reg::EFFECT, &[Reg(2)]);
+        b.define_function(entry, a).unwrap();
+        let program = b.build_verified().unwrap();
+        let data = extract_data_segment(program.program());
+        let mut state = CHostState::new(io::empty(), Vec::<u8>::new(), &data);
+        state.memory = vec![0; 9];
+        let mut vm = Vm::new(DynamicCHost::new(state), Limits::default());
+        let f = FuncRef::new(vm.install(program).unwrap(), entry);
+        let n = 0x89ab_cdef;
+        let result = vm
+            .run(f, &[Value::I64(5), Value::I64(n)], TraceMask::NONE, None)
+            .unwrap();
+        assert_eq!(result, [Value::I64(if width == 2 { 0xcdef } else { n })]);
+        assert_eq!(
+            &vm.host().state().memory[5..5 + width],
+            &n.to_be_bytes()[8 - width..]
+        );
+        let before = vm.host().state().memory.clone();
+        for address in [0, -1, 8, i64::MAX] {
+            assert!(
+                vm.run(
+                    f,
+                    &[Value::I64(address), Value::I64(0)],
+                    TraceMask::NONE,
+                    None
+                )
+                .is_err()
+            );
+            assert_eq!(vm.host().state().memory, before);
+        }
+
+        let alias = tiny_c::runtime::M68K_ZERO_ALIAS;
+        vm.host_mut().state_mut().memory = vec![0x55; alias + 4];
+        let result = vm
+            .run(f, &[Value::I64(0), Value::I64(n)], TraceMask::NONE, None)
+            .unwrap();
+        assert_eq!(result, [Value::I64(if width == 2 { 0xcdef } else { n })]);
+        let mem = &vm.host().state().memory;
+        assert_eq!(mem[0], 0x55);
+        assert_eq!(mem[alias], n.to_be_bytes()[8 - width]);
+        assert_eq!(&mem[1..width], &n.to_be_bytes()[9 - width..]);
+        assert_eq!(mem[alias + 1], 0x55);
+    }
+}
+
+#[test]
+fn translated_longwords_respect_zero_and_hardware_space() {
+    // MOVEA.L #address,A0; MOVE.L #$12345678,(A0); MOVE.L (A0),D0; RTS
+    for (high, expected) in [(0, 0x12345678), (0x40, 0)] {
+        let code = [
+            0x20, 0x7c, 0, high, 0, 0, 0x20, 0xbc, 0x12, 0x34, 0x56, 0x78, 0x20, 0x10, 0x4e, 0x75,
+        ];
+        assert_eq!(run_m68k_bytes(&code).unwrap(), expected);
+    }
 }

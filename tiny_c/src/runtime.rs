@@ -8,10 +8,10 @@
 
 use crate::compiler::{
     CompiledC, DataSegment, SYM_CALLOC, SYM_EXIT, SYM_FRAME_POP, SYM_FRAME_PUSH, SYM_FREE,
-    SYM_GETCHAR, SYM_LOAD8S, SYM_LOAD8U, SYM_LOAD16S, SYM_LOAD16U, SYM_LOAD32S, SYM_LOAD32U,
-    SYM_LOAD64, SYM_MALLOC, SYM_MEMCPY, SYM_MEMSET, SYM_PRINTF_ARG, SYM_PRINTF_FLUSH, SYM_PUTCHAR,
-    SYM_PUTS, SYM_STORE8, SYM_STORE16, SYM_STORE32, SYM_STORE64, SYM_STRCMP, SYM_STRCPY,
-    SYM_STRLEN, TRAP_EXIT,
+    SYM_GETCHAR, SYM_LOAD8S, SYM_LOAD8U, SYM_LOAD16BE, SYM_LOAD16S, SYM_LOAD16U, SYM_LOAD32BE,
+    SYM_LOAD32S, SYM_LOAD32U, SYM_LOAD64, SYM_MALLOC, SYM_MEMCPY, SYM_MEMSET, SYM_PRINTF_ARG,
+    SYM_PRINTF_FLUSH, SYM_PUTCHAR, SYM_PUTS, SYM_STORE8, SYM_STORE16, SYM_STORE16BE, SYM_STORE32,
+    SYM_STORE32BE, SYM_STORE64, SYM_STRCMP, SYM_STRCPY, SYM_STRLEN, TRAP_EXIT,
 };
 use execution_tape::host::{Host, HostContext, HostError, HostSig, SigHash, ValueRef};
 use execution_tape::host_binding::HostFunctions;
@@ -107,7 +107,7 @@ impl<R, W> CHostState<R, W> {
         if addr <= 0 {
             return Err(HostError::Failed);
         }
-        let start = addr as usize;
+        let start = usize::try_from(addr).map_err(|_| HostError::Failed)?;
         let end = start.checked_add(len).ok_or(HostError::Failed)?;
         if end > self.memory.len() {
             return Err(HostError::Failed);
@@ -119,7 +119,7 @@ impl<R, W> CHostState<R, W> {
         if addr <= 0 {
             return Err(HostError::Failed);
         }
-        let mut pos = addr as usize;
+        let mut pos = usize::try_from(addr).map_err(|_| HostError::Failed)?;
         let mut out = Vec::new();
         while pos < self.memory.len() {
             let b = self.memory[pos];
@@ -279,6 +279,54 @@ fn as_i64(v: ValueRef<'_>) -> Result<i64, HostError> {
         ValueRef::I64(n) => Ok(n),
         _ => Err(HostError::Failed),
     }
+}
+
+/// Byte zero of a translated Mac image aliases this vector byte in C memory.
+pub const M68K_ZERO_ALIAS: usize = 0xfc;
+
+// Widths 2 and 4 share the same bounds and byte order rules. Charge one
+// unit of host work per byte even though there is only one host call.
+fn load_be<const N: usize, R, W>(
+    s: &mut CHostState<R, W>,
+    args: &[ValueRef<'_>],
+    rets: &mut [Value],
+    _: HostContext<'_, '_>,
+) -> Result<u64, HostError> {
+    let ([ValueRef::I64(addr)], [out]) = (args, rets) else {
+        return Err(HostError::SignatureMismatch);
+    };
+    let mut bytes = [0u8; 8];
+    if *addr == 0 {
+        // Only the first byte aliases the vector slot. The rest stay at 1..N.
+        bytes[8 - N] = *s.memory.get(M68K_ZERO_ALIAS).ok_or(HostError::Failed)?;
+        bytes[9 - N..].copy_from_slice(&s.memory[1..N]);
+    } else {
+        let p = s.check_range(*addr, N)?;
+        bytes[8 - N..].copy_from_slice(&s.memory[p..p + N]);
+    }
+    *out = Value::I64(i64::from_be_bytes(bytes));
+    Ok(N as u64)
+}
+
+fn store_be<const N: usize, R, W>(
+    s: &mut CHostState<R, W>,
+    args: &[ValueRef<'_>],
+    rets: &mut [Value],
+    _: HostContext<'_, '_>,
+) -> Result<u64, HostError> {
+    let ([ValueRef::I64(addr), ValueRef::I64(value)], []) = (args, rets) else {
+        return Err(HostError::SignatureMismatch);
+    };
+    let bytes = value.to_be_bytes();
+    if *addr == 0 {
+        // Checking the alias also proves bytes 1..N exist for both widths.
+        *s.memory.get_mut(M68K_ZERO_ALIAS).ok_or(HostError::Failed)? = bytes[8 - N];
+        s.memory[1..N].copy_from_slice(&bytes[9 - N..]);
+    } else {
+        let p = s.check_range(*addr, N)?;
+        s.memory[p..p + N].copy_from_slice(&bytes[8 - N..]);
+    }
+    Ok(N as u64)
 }
 
 fn h_load8s<R, W>(
@@ -772,6 +820,14 @@ pub fn build_host_functions<R: Read + 'static, W: Write + 'static>()
         args: vec![ValueType::I64, ValueType::I64, ValueType::I64],
         rets: vec![ValueType::I64],
     };
+    f.register(SYM_LOAD16BE, i1_to_i1(), load_be::<2, R, W>)
+        .expect("big endian import");
+    f.register(SYM_STORE16BE, i2_to_0(), store_be::<2, R, W>)
+        .expect("big endian import");
+    f.register(SYM_LOAD32BE, i1_to_i1(), load_be::<4, R, W>)
+        .expect("big endian import");
+    f.register(SYM_STORE32BE, i2_to_0(), store_be::<4, R, W>)
+        .expect("big endian import");
     f.register(SYM_LOAD8S, i1_to_i1(), h_load8s)
         .expect("load8s");
     f.register(SYM_LOAD8U, i1_to_i1(), h_load8u)
@@ -984,6 +1040,10 @@ impl<R: Read + 'static, W: Write + 'static> Host for DynamicCHost<R, W> {
         ctx: HostContext<'_, '_>,
     ) -> Result<u64, HostError> {
         match symbol {
+            SYM_LOAD16BE => load_be::<2, R, W>(&mut self.state, args, rets, ctx),
+            SYM_STORE16BE => store_be::<2, R, W>(&mut self.state, args, rets, ctx),
+            SYM_LOAD32BE => load_be::<4, R, W>(&mut self.state, args, rets, ctx),
+            SYM_STORE32BE => store_be::<4, R, W>(&mut self.state, args, rets, ctx),
             SYM_LOAD8S => h_load8s(&mut self.state, args, rets, ctx),
             SYM_LOAD8U => h_load8u(&mut self.state, args, rets, ctx),
             SYM_LOAD16S => h_load16s(&mut self.state, args, rets, ctx),

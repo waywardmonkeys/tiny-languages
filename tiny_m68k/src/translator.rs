@@ -34,7 +34,10 @@ use execution_tape::program::{HostSigId, Program, ValueType};
 use execution_tape::value::FuncId;
 use execution_tape::verifier::VerifiedProgram;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use tiny_c::compiler::{SYM_LOAD8U, SYM_LOAD32U, SYM_STORE8, SYM_STORE32};
+use tiny_c::compiler::{
+    SYM_LOAD8U, SYM_LOAD16BE, SYM_LOAD32BE, SYM_LOAD32U, SYM_STORE8, SYM_STORE16BE, SYM_STORE32,
+    SYM_STORE32BE,
+};
 
 // Execution-tape global indices for 68000 CPU registers & flags
 const G_D0: u32 = 0;
@@ -94,6 +97,10 @@ pub struct TranslatedM68k {
 
 #[derive(Clone, Copy)]
 struct MemImports {
+    load16be: HostSigId,
+    load32be: HostSigId,
+    store16be: HostSigId,
+    store32be: HostSigId,
     load8u: HostSigId,
     store8: HostSigId,
     load32u: HostSigId,
@@ -800,6 +807,10 @@ pub fn translate_image(image: &Mac68kImage) -> Result<TranslatedM68k, String> {
         rets: vec![],
     };
     let mem_imports = MemImports {
+        load16be: builder.host_sig_for(SYM_LOAD16BE, i1_i1.clone()),
+        load32be: builder.host_sig_for(SYM_LOAD32BE, i1_i1.clone()),
+        store16be: builder.host_sig_for(SYM_STORE16BE, i2_0.clone()),
+        store32be: builder.host_sig_for(SYM_STORE32BE, i2_0.clone()),
         load8u: builder.host_sig_for(SYM_LOAD8U, i1_i1.clone()),
         store8: builder.host_sig_for(SYM_STORE8, i2_0.clone()),
         load32u: builder.host_sig_for(SYM_LOAD32U, i1_i1),
@@ -1099,7 +1110,7 @@ fn emit_main_dispatcher(
         asm.global_set(g, r_zero);
     }
 
-    // Initialize A5 = image.a5_addr, A7 (SP) = 0x000F_E000 (safely inside 1 MiB CHostState memory!)
+    // Initialize A5 and leave 256 bytes above the initial stack pointer.
     let r_a5 = asm.alloc_register(ValueType::I64);
     asm.const_i64(r_a5, i64::from(image.a5_addr));
     asm.global_set(G_A5, r_a5);
@@ -1110,12 +1121,14 @@ fn emit_main_dispatcher(
     asm.const_i64(r_sp, sp_init);
     asm.global_set(G_SP, r_sp);
 
-    // Write 4 zero bytes at (SP) as sentinel return PC = 0
-    for i in 0..4i64 {
-        let r_addr = asm.alloc_register(ValueType::I64);
-        asm.const_i64(r_addr, sp_init + i);
-        asm.host_call_sig_id(Reg::EFFECT, mem.store8, Reg::EFFECT, &[r_addr, r_zero], &[]);
-    }
+    // A zero return PC terminates dispatch.
+    asm.host_call_sig_id(
+        Reg::EFFECT,
+        mem.store32be,
+        Reg::EFFECT,
+        &[r_sp, r_zero],
+        &[],
+    );
 
     // Set NEXT_PC = entry_point
     let r_entry = asm.alloc_register(ValueType::I64);
@@ -1284,102 +1297,55 @@ impl<'a> SegEmitter<'a> {
         dst
     }
 
-    // Big-endian memory loads & stores via byte host calls (`c.load8u` / `c.store8`)
+    // Ignore hardware space as before. The trap register bridge uses separate
+    // little-endian C operations and must never pass through this path.
+    fn memory_address(&mut self, addr: Reg, size: Size, done: Label) -> Reg {
+        let hw = self.const_i64(0x0040_0000);
+        let skip = self.asm.alloc_register(ValueType::Bool);
+        let access = self.asm.label();
+        self.asm.i64_ge(skip, addr, hw).br(skip, done, access);
+        self.asm.place(access).expect("place RAM access");
+        if size != Size::Byte {
+            return addr;
+        }
+        let zero = self.asm.alloc_register(ValueType::Bool);
+        let alias = self.const_i64(tiny_c::runtime::M68K_ZERO_ALIAS as i64);
+        let byte = self.asm.alloc_register(ValueType::I64);
+        self.asm
+            .i64_eq(zero, addr, self.r_zero)
+            .select(byte, zero, alias, addr);
+        byte
+    }
+
     fn load_be(&mut self, addr: Reg, size: Size) -> Reg {
-        // Classic 68000 Mac has no MMU; address 0 is writable RAM (e.g. 1986 3D Animator passes
-        // an uninitialized NULL buffer to fgets()). Since tiny_c reserves addr==0 as a null trap,
-        // map byte 0 transparently to unused 68K vector byte 0x00FC!
         let out = self.asm.alloc_register(ValueType::I64);
         self.asm.mov(out, self.r_zero);
-        let r_hw_base = self.const_i64(0x0040_0000);
-        let skip = self.asm.alloc_register(ValueType::Bool);
-        self.asm.i64_ge(skip, addr, r_hw_base);
-        let lbl_done = self.asm.label();
-        let lbl_read = self.asm.label();
-        self.asm.br(skip, lbl_done, lbl_read);
-
-        let _ = self.asm.place(lbl_read);
-        let is_zero = self.asm.alloc_register(ValueType::Bool);
-        self.asm.i64_eq(is_zero, addr, self.r_zero);
-        let r_zero_alias = self.const_i64(0x00fc);
-        let a0 = self.asm.alloc_register(ValueType::I64);
-        self.asm.select(a0, is_zero, r_zero_alias, addr);
-        let b0 = self.asm.alloc_register(ValueType::I64);
+        let done = self.asm.label();
+        let addr = self.memory_address(addr, size, done);
+        let import = match size {
+            Size::Byte => self.mem.load8u,
+            Size::Word => self.mem.load16be,
+            Size::Long => self.mem.load32be,
+        };
         self.asm
-            .host_call_sig_id(Reg::EFFECT, self.mem.load8u, Reg::EFFECT, &[a0], &[b0]);
-        let mut acc = b0;
-        if size != Size::Byte {
-            let r8 = self.const_i64(8);
-            for i in 1..size.bytes() {
-                let ri = self.const_i64(i64::from(i));
-                let a_i = self.asm.alloc_register(ValueType::I64);
-                self.asm.i64_add(a_i, addr, ri);
-                let bi = self.asm.alloc_register(ValueType::I64);
-                self.asm
-                    .host_call_sig_id(Reg::EFFECT, self.mem.load8u, Reg::EFFECT, &[a_i], &[bi]);
-                let sh = self.asm.alloc_register(ValueType::I64);
-                let nxt = self.asm.alloc_register(ValueType::I64);
-                self.asm.i64_shl(sh, acc, r8);
-                self.asm.i64_or(nxt, sh, bi);
-                acc = nxt;
-            }
-        }
-        self.asm.mov(out, acc);
-        self.asm.jmp(lbl_done);
-
-        let _ = self.asm.place(lbl_done);
+            .host_call_sig_id(Reg::EFFECT, import, Reg::EFFECT, &[addr], &[out])
+            .jmp(done);
+        self.asm.place(done).expect("place load end");
         out
     }
 
     fn store_be(&mut self, addr: Reg, size: Size, val: Reg) {
-        // Classic 68000 Mac has no MMU; map byte 0 transparently to unused 68K vector byte 0x00FC
-        // so both `*(long*)0 = ...` and NULL-buffer `fgets(NULL, ...)` work without trapping tiny_c!
-        let r_hw_base = self.const_i64(0x0040_0000);
-        let skip = self.asm.alloc_register(ValueType::Bool);
-        self.asm.i64_ge(skip, addr, r_hw_base);
-        let lbl_skip = self.asm.label();
-        let lbl_write = self.asm.label();
-        self.asm.br(skip, lbl_skip, lbl_write);
-
-        let _ = self.asm.place(lbl_write);
-        let n = size.bytes();
-        for i in 0..n {
-            let shift = (n - 1 - i) * 8;
-            let byte_val = if shift == 0 {
-                let b = self.asm.alloc_register(ValueType::I64);
-                self.asm.i64_and(b, val, self.r_mask8);
-                b
-            } else {
-                let r_sh = self.const_i64(i64::from(shift));
-                let shifted = self.asm.alloc_register(ValueType::I64);
-                let b = self.asm.alloc_register(ValueType::I64);
-                self.asm.i64_shr(shifted, val, r_sh);
-                self.asm.i64_and(b, shifted, self.r_mask8);
-                b
-            };
-            let a_i = if i == 0 {
-                let is_zero = self.asm.alloc_register(ValueType::Bool);
-                self.asm.i64_eq(is_zero, addr, self.r_zero);
-                let r_zero_alias = self.const_i64(0x00fc);
-                let a = self.asm.alloc_register(ValueType::I64);
-                self.asm.select(a, is_zero, r_zero_alias, addr);
-                a
-            } else {
-                let ri = self.const_i64(i64::from(i));
-                let a = self.asm.alloc_register(ValueType::I64);
-                self.asm.i64_add(a, addr, ri);
-                a
-            };
-            self.asm.host_call_sig_id(
-                Reg::EFFECT,
-                self.mem.store8,
-                Reg::EFFECT,
-                &[a_i, byte_val],
-                &[],
-            );
-        }
-        self.asm.jmp(lbl_skip);
-        let _ = self.asm.place(lbl_skip);
+        let done = self.asm.label();
+        let addr = self.memory_address(addr, size, done);
+        let import = match size {
+            Size::Byte => self.mem.store8,
+            Size::Word => self.mem.store16be,
+            Size::Long => self.mem.store32be,
+        };
+        self.asm
+            .host_call_sig_id(Reg::EFFECT, import, Reg::EFFECT, &[addr, val], &[])
+            .jmp(done);
+        self.asm.place(done).expect("place store end");
     }
 
     fn push_long(&mut self, val: Reg) {

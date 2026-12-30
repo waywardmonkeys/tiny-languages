@@ -34,7 +34,15 @@ use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
 
-/// Host ABI symbols used by compiled C89 tapes.
+// Host ABI symbols used by compiled C89 tapes.
+/// Load a 16-bit big-endian value from translated Mac RAM.
+pub const SYM_LOAD16BE: &str = "m68k.load16be";
+/// Load a 32-bit big-endian value from translated Mac RAM.
+pub const SYM_LOAD32BE: &str = "m68k.load32be";
+/// Store the low 16 bits into translated Mac RAM.
+pub const SYM_STORE16BE: &str = "m68k.store16be";
+/// Store the low 32 bits into translated Mac RAM.
+pub const SYM_STORE32BE: &str = "m68k.store32be";
 pub const SYM_LOAD8S: &str = "c.load8s";
 pub const SYM_LOAD8U: &str = "c.load8u";
 pub const SYM_LOAD16S: &str = "c.load16s";

@@ -7,8 +7,7 @@
 //!   in `execution_tape` globals (`0..=20`), so every basic block / translated
 //!   68K function shares exact register state across `JSR`/`RTS` and indirect
 //!   calls (`JSR (A2)`, `JMP (A0)`).
-//! - Memory loads/stores use the exact same `c.load8s/u`, `c.store8` host calls
-//!   as `tiny_c` (converting 68K big-endian 16/32-bit reads/writes cleanly),
+//! - Mac RAM uses checked big-endian word and longword imports alongside C byte imports,
 //!   and the full Classic Mac address space (`CODE 1..N`, `A5` globals, patched
 //!   `A5` Jump Table) is embedded in the tape's `TINYC\0\0\0` static data blob!
 //! - Classic Mac A-line traps (`0xA000..0xAFFF`) lower directly to named
