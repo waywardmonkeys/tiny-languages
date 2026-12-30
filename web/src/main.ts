@@ -140,6 +140,8 @@ interface ImportIssue {
 
 interface TinyVMHandle {
   checkImports(bytes: Uint8Array): ImportIssue[]
+  macRegisters(): Record<string, number | undefined> | undefined
+  toggleGuestBreakpoint(address: number): boolean
   readonly running: boolean
   readonly frame: number
   readonly instrs: number
@@ -417,6 +419,7 @@ class ReplApp extends App<AppState> {
       if (!self.#liveTape) throw new Error('No live tape session is running')
       return self.#liveTape
     }
+    const inspect = () => self.#liveTape ?? self.#debugSession
     const readU8 = (addr: number): number => req().read_u8(addr)
     const readU16 = (addr: number): number => ((readU8(addr) << 8) | readU8(addr + 1)) & 0xffff
     const readI16 = (addr: number): number => (readU16(addr) << 16) >> 16
@@ -446,10 +449,29 @@ class ReplApp extends App<AppState> {
           })
         } finally { catalog.free() }
       },
+      macRegisters() {
+        const regs = inspect()?.mac_registers()
+        if (!regs) return undefined
+        try {
+          const result: Record<string, number | undefined> = { pc: regs.pc }
+          for (const bank of ['D', 'A']) {
+            for (let i = 0; i < 8; ++i) result[bank + i] = regs.read(bank + i)
+          }
+          for (const name of ['X', 'N', 'Z', 'V', 'C', 'NEXT_PC']) result[name] = regs.read(name)
+          return result
+        } finally { regs.free() }
+      },
+      toggleGuestBreakpoint(address) {
+        if (!Number.isInteger(address) || address < 0 || address > 0xffffffff) {
+          throw new RangeError('Expected a 32-bit guest address')
+        }
+        if (!self.#debugSession) throw new Error('No paused debug session')
+        return self.#debugSession.toggle_guest_breakpoint(address)
+      },
       get running() { return self.#liveTape !== null && !self.#liveTape.done },
       get frame() { return self.#aiFrame },
       get instrs() { return self.#liveTape ? Number(self.#liveTape.instrs) : 0 },
-      get memorySize() { return self.#liveTape ? self.#liveTape.memory_size() : 0 },
+      get memorySize() { return inspect()?.memory_size() ?? 0 },
       get fbWidth() { return self.#liveTape ? self.#liveTape.fb_width : 0 },
       get fbHeight() { return self.#liveTape ? self.#liveTape.fb_height : 0 },
       get fbAddr() { return self.#liveTape ? self.#liveTape.fb_addr : 0 },
@@ -477,7 +499,11 @@ class ReplApp extends App<AppState> {
       readI16,
       readU32,
       readI32,
-      readBytes: (addr: number, len: number) => new Uint8Array(req().read_bytes(addr, len)),
+      readBytes(addr, len) {
+        const session = inspect()
+        if (!session) throw new Error('No live or paused session')
+        return session.read_bytes(addr, len)
+      },
       readRect: (addr: number) => ({
         top: readI16(addr),
         left: readI16(addr + 2),
@@ -1092,14 +1118,8 @@ class ReplApp extends App<AppState> {
         this.#stopSlowMoTimer()
         return
       }
-      const prevLine = this.state.debug.sourceLine
       const snap = this.#debugSession.step_instruction()
-      const atPcBp = this.#breakpoints.has(`${snap.func_id}:${snap.pc}`)
-      const atLineBp =
-        snap.source_line > 0 &&
-        snap.source_line !== prevLine &&
-        this.#lineBreakpoints.has(snap.source_line)
-      const atBp = !snap.done && (atPcBp || atLineBp)
+      const atBp = snap.hit_breakpoint
       if (atBp) {
         this.#stopSlowMoTimer()
       }
@@ -1111,8 +1131,9 @@ class ReplApp extends App<AppState> {
         })
       }
     }, SLOW_MO_INTERVAL_MS)
-    // Take the first step immediately so the toggle feels snappy, then every 250ms!
-    this.#applyDebugSnapshot(this.#debugSession.step_instruction())
+    const first = this.#debugSession.step_instruction()
+    if (first.hit_breakpoint) this.#stopSlowMoTimer()
+    this.#applyDebugSnapshot(first)
   }
 
   debugStop(): void {

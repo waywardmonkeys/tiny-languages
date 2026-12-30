@@ -265,6 +265,30 @@ impl DebugSession {
         self.build_snapshot()
     }
 
+    /// Read a copy of the paused machine registers, if the tape is marked.
+    pub fn mac_registers(&self) -> Option<MacRegisters> {
+        let (DebugVm::C(vm), Positions::M68k(program)) = (&self.vm, &self.positions) else {
+            return None;
+        };
+        MacRegisters::capture(vm, self.saved?, program)
+    }
+
+    /// Byte length of raw linear RAM, or zero on languages without C memory.
+    pub fn memory_size(&self) -> u32 {
+        match &self.vm {
+            DebugVm::C(vm) => vm.host().state().memory.len() as u32,
+            _ => 0,
+        }
+    }
+
+    /// Copy a checked range of raw linear RAM without advancing execution.
+    pub fn read_bytes(&self, addr: f64, len: f64) -> Result<Vec<u8>, JsValue> {
+        let DebugVm::C(vm) = &self.vm else {
+            return Err(JsValue::from_str("no linear memory"));
+        };
+        crate::host_bundle::copy_ram(&vm.host().state().memory, addr, len)
+    }
+
     /// Toggle a bytecode breakpoint at `(func_id, pc)`. Returns `true` if now set.
     pub fn toggle_breakpoint(&mut self, func_id: u32, pc: u32) -> bool {
         let key = (func_id, pc);
@@ -313,20 +337,7 @@ impl DebugSession {
 
     /// Execute **one** `execution_tape` VM instruction and pause again!
     pub fn step_instruction(&mut self) -> DebugSnapshot {
-        self.hit_breakpoint = false;
-        let Some(comp_id) = self.saved.take() else {
-            return self.build_snapshot();
-        };
-        let outcome = match &mut self.vm {
-            DebugVm::Basic(vm) => drive_one(vm, comp_id, &mut self.trace),
-            DebugVm::Forth(vm) => drive_one(vm, comp_id, &mut self.trace),
-            DebugVm::Lisp(vm) => drive_one(vm, comp_id, &mut self.trace),
-            DebugVm::Scheme(vm) => drive_one(vm, comp_id, &mut self.trace),
-            DebugVm::Logo(vm) => drive_one(vm, comp_id, &mut self.trace),
-            DebugVm::C(vm) => drive_one(vm, comp_id, &mut self.trace),
-        };
-        self.apply_outcome(outcome);
-        self.build_snapshot()
+        self.run_step_mode(StepMode::Instruction)
     }
 
     /// Advance to the next source line or 68k instruction, or one VM instruction on unmapped tapes.
@@ -686,8 +697,8 @@ impl DebugSession {
         let (source_line, guest_pc) = match self.positions {
             Positions::Lines(_) => (position.unwrap_or(0), None),
             Positions::M68k(_) => {
-                if let (Some(id), DebugVm::C(vm)) = (self.saved, &self.vm) {
-                    let mut machine = machine_registers(vm, id, position);
+                if let Some(snapshot) = self.mac_registers() {
+                    let mut machine = snapshot.render();
                     machine.push_str(&registers);
                     registers = machine;
                 }
@@ -732,23 +743,9 @@ impl DebugSession {
     }
 }
 
-fn drive_one<H: execution_tape::host::Host>(
-    vm: &mut Vm<H>,
-    comp_id: ComputationId,
-    trace: &mut DebugTrace,
-) -> Result<TurnOutcome, String> {
-    let opts = TurnOptions::default().trace(TraceMask::INSTR, trace);
-    let mut turn = vm.resume(comp_id, opts).map_err(|e| format!("{e:?}"))?;
-    match turn.drive(1) {
-        Ok(_) => turn
-            .finish()
-            .map_err(|_| "failed to save paused debug computation".to_string()),
-        Err(trap) => Ok(TurnOutcome::Trapped(trap)),
-    }
-}
-
 #[derive(Clone, Copy)]
 enum StepMode {
+    Instruction,
     Continue,
     Line,
     Over,
@@ -774,6 +771,7 @@ fn drive_step_mode<H: execution_tape::host::Host>(
     let start = positions.at((origin.location.func.0, origin.location.pc.0));
     let mut previous = start;
     let motion = match mode {
+        StepMode::Instruction => Motion::Into,
         StepMode::Over => Motion::Over(origin.activation.clone()),
         StepMode::Out => Motion::Out(origin.activation.clone()),
         StepMode::Line if matches!(positions, Positions::Lines(lines) if lines.is_empty()) => {
@@ -833,35 +831,69 @@ fn drive_step_mode<H: execution_tape::host::Host>(
     (res, hit_bp)
 }
 
-fn machine_registers(vm: &CDebugVm, id: ComputationId, pc: Option<u32>) -> String {
+/// Immutable register snapshot for a translated Mac tape.
+#[wasm_bindgen]
+pub struct MacRegisters {
+    /// Original address of the current instruction, absent during dispatch.
+    pub pc: Option<u32>,
+    values: [Option<u32>; 22],
+    unset: u32,
+}
+
+#[wasm_bindgen]
+impl MacRegisters {
+    /// Read D0–D7, A0–A7, X, N, Z, V, C or NEXT_PC. Unset values are absent.
+    pub fn read(&self, name: &str) -> Option<u32> {
+        self.values[Self::NAMES.iter().position(|n| *n == name)?]
+    }
+}
+
+impl MacRegisters {
     const NAMES: [&str; 22] = [
         "D0", "D1", "D2", "D3", "D4", "D5", "D6", "D7", "A0", "A1", "A2", "A3", "A4", "A5", "A6",
         "A7", "X", "N", "Z", "V", "C", "NEXT_PC",
     ];
-    let mut text = String::new();
-    let Ok(view) = vm.inspect(id) else {
-        return text;
-    };
-    let Some(frame) = view.frames().next() else {
-        return text;
-    };
-    if let Some(pc) = pc {
-        let _ = writeln!(text, "68k PC = 0x{pc:08X}");
-    }
-    for (index, name) in NAMES.iter().enumerate() {
-        match view.global(frame.location.unit, index as u32) {
-            GlobalValue::Set(Value::I64(value)) => {
-                let _ = writeln!(text, "{name} = 0x{:08X}", *value as u32);
-            }
+
+    pub(crate) fn capture(
+        vm: &CDebugVm,
+        id: ComputationId,
+        program: &execution_tape::verifier::VerifiedProgram,
+    ) -> Option<Self> {
+        let view = vm.inspect(id).ok()?;
+        let loc = view.frames().next()?.location;
+        let pc = guest_pc(program, (loc.func.0, loc.pc.0), false);
+        let mut unset = 0;
+        let values = std::array::from_fn(|i| match view.global(loc.unit, i as u32) {
+            GlobalValue::Set(Value::I64(value)) => Some(*value as u32),
             GlobalValue::Unset => {
-                let _ = writeln!(text, "{name} = unset");
+                unset |= 1 << i;
+                None
             }
-            _ => {
-                let _ = writeln!(text, "{name} = unavailable");
+            _ => None,
+        });
+        Some(Self { pc, values, unset })
+    }
+
+    fn render(&self) -> String {
+        let mut text = String::new();
+        if let Some(pc) = self.pc {
+            let _ = writeln!(text, "68k PC = 0x{pc:08X}");
+        }
+        for (index, name) in Self::NAMES.iter().enumerate() {
+            match self.values[index] {
+                Some(value) => {
+                    let _ = writeln!(text, "{name} = 0x{value:08X}");
+                }
+                None if self.unset & (1 << index) != 0 => {
+                    let _ = writeln!(text, "{name} = unset");
+                }
+                None => {
+                    let _ = writeln!(text, "{name} = unavailable");
+                }
             }
         }
+        text
     }
-    text
 }
 
 fn inspect_vm<H: execution_tape::host::Host>(
@@ -1084,6 +1116,31 @@ mod tests {
             Some(crate::TapeHostCatalog::default()),
         );
         assert!(result.err().unwrap().contains("68k 0x00010000"));
+    }
+
+    #[test]
+    fn live_and_paused_views_agree_at_a_machine_boundary() {
+        let bytes = tape(&[0x70, 42, 0x72, 1, 0x4e, 0x75]);
+        let mut dbg = DebugSession::create_from_tape(&bytes).unwrap();
+        let mut live = crate::host_bundle::TapeSession::new(&bytes, None, None, None).unwrap();
+        assert_eq!(dbg.mac_registers().unwrap().read("D0"), None);
+        dbg.toggle_guest_breakpoint(0x10002);
+        let stop = dbg.continue_run();
+        assert!(live.step_frame(stop.step_count() as u32));
+        for reg in [dbg.mac_registers().unwrap(), live.mac_registers().unwrap()] {
+            assert_eq!(reg.pc, Some(0x10002));
+            assert_eq!(reg.read("D0"), Some(42));
+            assert_eq!(reg.read("A7"), Some(0xfff00));
+            assert_eq!(reg.read("D8"), None);
+        }
+        assert_eq!(dbg.memory_size(), live.memory_size());
+        let mut copy = dbg.read_bytes(65536.0, 2.0).unwrap();
+        assert_eq!(copy, [0x70, 42]);
+        copy[0] = 0;
+        assert_ne!(copy, dbg.read_bytes(65536.0, 2.0).unwrap());
+        assert_eq!(live.read_bytes(65536.0, 2.0).unwrap(), [0x70, 42]);
+        assert!(!live.step_frame(1024));
+        assert!(live.mac_registers().is_none());
     }
 
     #[test]

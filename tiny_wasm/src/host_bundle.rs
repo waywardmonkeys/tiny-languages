@@ -253,6 +253,24 @@ pub fn make_dynamic_host(
     Ok(host)
 }
 
+fn ram_range(mem: &[u8], addr: f64, len: f64) -> Option<&[u8]> {
+    // Reject fractional and wrapping JS inputs before conversion to a Wasm index.
+    if ![addr, len]
+        .into_iter()
+        .all(|v| v >= 0.0 && v <= u32::MAX as f64 && v.fract() == 0.0)
+    {
+        return None;
+    }
+    let start = addr as usize;
+    mem.get(start..start.checked_add(len as usize)?)
+}
+
+pub(crate) fn copy_ram(mem: &[u8], addr: f64, len: f64) -> Result<Vec<u8>, JsValue> {
+    ram_range(mem, addr, len)
+        .map(<[u8]>::to_vec)
+        .ok_or_else(|| JsValue::from_str("memory read out of bounds"))
+}
+
 /// Interactive `requestAnimationFrame`-driven tape session!
 ///
 /// Resumes a paused `execution_tape::Vm` computation for a bounded instruction
@@ -264,6 +282,7 @@ pub struct TapeSession {
     vm: Vm<DynamicCHost<io::Empty, Vec<u8>>>,
     program: Arc<execution_tape::verifier::VerifiedProgram>,
     saved: Option<ComputationId>,
+    mac: bool,
     total_instrs: u64,
     value: String,
     error: String,
@@ -306,6 +325,7 @@ impl TapeSession {
         verified: execution_tape::verifier::VerifiedProgram,
         host: DynamicCHost<io::Empty, Vec<u8>>,
     ) -> Result<Self, JsValue> {
+        let mac = crate::debug::is_mac(verified.program());
         let program = Arc::new(verified);
         let entry = find_entry_func(program.program());
         // Generous per-turn limits so interactive games run smoothly across frames
@@ -327,6 +347,7 @@ impl TapeSession {
             vm,
             program,
             saved: Some(comp_id),
+            mac,
             total_instrs: 0,
             value: String::new(),
             error: String::new(),
@@ -422,19 +443,17 @@ impl TapeSession {
             .ok_or_else(|| JsValue::from_str("memory read out of bounds"))
     }
 
-    /// Read a slice of bytes from guest linear memory.
-    pub fn read_bytes(&self, addr: f64, len: u32) -> Result<Vec<u8>, JsValue> {
-        let start = addr as i64;
-        if start < 0 {
-            return Err(JsValue::from_str("memory read out of bounds"));
+    /// Copy a checked range of raw linear RAM between live frames.
+    pub fn read_bytes(&self, addr: f64, len: f64) -> Result<Vec<u8>, JsValue> {
+        copy_ram(&self.vm.host().state().memory, addr, len)
+    }
+
+    /// Snapshot the machine registers at this frame boundary, if marked.
+    pub fn mac_registers(&self) -> Option<crate::debug::MacRegisters> {
+        if !self.mac {
+            return None;
         }
-        let s = start as usize;
-        let e = s.saturating_add(len as usize);
-        let mem = &self.vm.host().state().memory;
-        if e > mem.len() {
-            return Err(JsValue::from_str("memory read out of bounds"));
-        }
-        Ok(mem[s..e].to_vec())
+        crate::debug::MacRegisters::capture(&self.vm, self.saved?, &self.program)
     }
 
     /// Write one byte to guest linear memory.
@@ -634,6 +653,24 @@ mod frame_tests {
     use execution_tape::asm::{Asm, FunctionSig, ProgramBuilder, Reg};
     use execution_tape::host::HostSig;
     use execution_tape::program::ValueType;
+
+    #[test]
+    fn memory_inspection_rejects_wrapping_or_fractional_indices() {
+        let mem = &[1, 2, 3];
+        assert_eq!(ram_range(mem, 1.0, 2.0), Some(&mem[1..]));
+        assert_eq!(ram_range(mem, 3.0, 0.0), Some(&mem[3..]));
+        for v in [
+            f64::NAN,
+            f64::INFINITY,
+            -1.0,
+            1.25,
+            4.0,
+            u32::MAX as f64 + 1.0,
+        ] {
+            assert!(ram_range(mem, v, 0.0).is_none());
+            assert!(ram_range(mem, 0.0, v).is_none());
+        }
+    }
 
     fn session(fail: bool) -> TapeSession {
         let mut b = ProgramBuilder::new();

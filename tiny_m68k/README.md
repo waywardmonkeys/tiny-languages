@@ -63,3 +63,16 @@ when available. Missing and incompatible imports block startup if used.
 An untyped function or deferred fallback still needs runtime checking.
 Rust callers of the host-aware WASM entry points can pass `None` for the new
 last argument to retain late binding.
+
+## Inspecting the browser session
+
+`window.tinyVM.macRegisters()` snapshots the paused or live machine as a plain
+object. Read `pc` for the instruction and `NEXT_PC` for the dispatch target.
+Unavailable values are undefined. In Debug, set or clear an address with
+`window.tinyVM.toggleGuestBreakpoint(0x10000)` and press Continue.
+
+`window.tinyVM.readBytes(address, length)` copies raw RAM in either session.
+The range must fit inside `memorySize`. This view shows physical bytes before
+guest address translation. Typed writes remain live-session operations.
+The Rust WASM wrapper for `read_bytes` now accepts a floating-point length
+to reject invalid JavaScript values before integer conversion.
