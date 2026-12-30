@@ -3056,14 +3056,25 @@ fn emit_chunk_fn(
     }
     let exit_lbl = asm.label_named("seg_exit");
 
-    // Emit binary-search PC dispatch tree at entry of this segment function!
-    // O(log N) comparisons (~11 comparisons for 2000 instructions) -> super fast & clean!
+    // A byte-indexed table preserves exact PCs, including holes and odd addresses.
+    // Bound the table by instruction count so sparse chunks stay compact.
+    let invalid = asm.label_named("unmapped_instruction");
     let r_pc = asm.alloc_register(ValueType::I64);
     asm.global_get(r_pc, G_NEXT_PC);
-    let sorted_pcs: Vec<u32> = insns.iter().map(|i| i.pc).collect();
-    let unmapped = asm.label_named("unmapped_instruction");
-    emit_pc_bsearch(&mut asm, r_pc, &sorted_pcs, &labels, unmapped);
-    asm.place(unmapped).expect("place unmapped instruction");
+    if (seg_end - seg_base) as usize <= 6 * insns.len() {
+        let base = asm.alloc_register(ValueType::I64);
+        let index = asm.alloc_register(ValueType::I64);
+        asm.const_i64(base, i64::from(seg_base))
+            .i64_sub(index, r_pc, base);
+        let targets: Vec<_> = (seg_base..seg_end)
+            .map(|pc| labels.get(&pc).copied().unwrap_or(invalid))
+            .collect();
+        asm.br_table(index, &targets, invalid);
+    } else {
+        let pcs: Vec<_> = insns.iter().map(|i| i.pc).collect();
+        emit_pc_bsearch(&mut asm, r_pc, &pcs, &labels, invalid);
+    }
+    asm.place(invalid).expect("place invalid PC");
     asm.trap(TRAP_UNMAPPED_PC);
 
     let mut em = SegEmitter {
