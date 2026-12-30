@@ -35,6 +35,12 @@ fn run_m68k_bytes(code: &[u8]) -> Result<i64, Trap> {
         &execution_tape::verifier::VerifyConfig::default(),
     )
     .expect("verify tape");
+    assert!(
+        verified
+            .functions()
+            .flat_map(|function| function.instructions())
+            .any(|i| i.span.is_some_and(|span| span.get() == 0x10001))
+    );
     let data = extract_data_segment(verified.program());
     let entry = find_entry_func(verified.program());
     let state = CHostState::new(io::empty(), Vec::<u8>::new(), &data);

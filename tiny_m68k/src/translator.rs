@@ -30,7 +30,7 @@ use crate::decoder::{AluOp, BitOp, Cond, DecodedInsn, Ea, InsnKind, ShiftKind, S
 pub use crate::traps::mac_trap_name;
 use execution_tape::asm::{Asm, FunctionSig, Label, ProgramBuilder, Reg};
 use execution_tape::host::HostSig;
-use execution_tape::program::{HostSigId, Program, ValueType};
+use execution_tape::program::{HostSigId, Program, SpanId, ValueType};
 use execution_tape::value::FuncId;
 use execution_tape::verifier::VerifiedProgram;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -54,8 +54,9 @@ const G_NEXT_PC: u32 = 21;
 /// A nonzero transfer target did not identify a translated instruction.
 pub const TRAP_UNMAPPED_PC: u32 = 0x68_0000;
 
-/// Fixed 16-byte register-bridge block in low RAM for A-line Mac traps:
+/// Little-endian register bridge in low RAM for A-line Mac traps:
 /// `[0x400]=SP, [0x404]=D0, [0x408]=A0, [0x40C]=A1` (32-bit LE).
+/// Callback PC, trap PC and optional FP68K CCR follow at +16, +20 and +24.
 pub const M68K_TRAP_REGS_ADDR: i64 = 0x0400;
 
 /// Input segment description for a Classic 68K Mac binary.
@@ -1013,6 +1014,7 @@ pub fn translate_image(image: &Mac68kImage) -> Result<TranslatedM68k, String> {
     data_blob.extend_from_slice(b"TINYC\0\0\0");
     data_blob.extend_from_slice(&static_mem);
     let _ = builder.const_bytes(&data_blob);
+    let _ = builder.const_bytes(tiny_c::runtime::M68K_DEBUG);
 
     let sym_entries: [(&str, i64); 3] = [
         ("A5_BASE", i64::from(image.a5_addr)),
@@ -3065,6 +3067,7 @@ fn emit_chunk_fn(
     for (idx, &ins) in insns.iter().enumerate() {
         let lbl = em.labels[&ins.pc];
         em.asm.place(lbl).expect("place insn label");
+        em.asm.span(SpanId::new(u64::from(ins.pc) + 1));
         let terminated = em.emit_insn(ins);
         if !terminated {
             let fall_pc = ins.pc + ins.len;
@@ -3080,7 +3083,9 @@ fn emit_chunk_fn(
     }
 
     em.asm.place(em.exit_lbl).expect("place seg_exit");
-    em.asm.ret(Reg::EFFECT, &[em.r_zero]);
+    em.asm
+        .span(SpanId::new(u64::MAX))
+        .ret(Reg::EFFECT, &[em.r_zero]);
     Ok(em.asm)
 }
 
