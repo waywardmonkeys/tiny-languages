@@ -262,7 +262,7 @@ pub fn make_dynamic_host(
 #[wasm_bindgen]
 pub struct TapeSession {
     vm: Vm<DynamicCHost<io::Empty, Vec<u8>>>,
-    program: Program,
+    program: Arc<execution_tape::verifier::VerifiedProgram>,
     saved: Option<ComputationId>,
     total_instrs: u64,
     value: String,
@@ -286,15 +286,23 @@ impl TapeSession {
             &execution_tape::verifier::VerifyConfig::default(),
         )
         .map_err(|e| JsValue::from_str(&format!("tape verification failed: {e:?}")))?;
-        let program_out = verified.program().clone();
-        let entry = find_entry_func(&program_out);
-        let data_seg = extract_data_segment(&program_out);
-        let global_addrs = extract_global_addrs(&program_out);
+        let program_out = verified.program();
+        let data_seg = extract_data_segment(program_out);
+        let global_addrs = extract_global_addrs(program_out);
         let state = CHostState::new(io::empty(), Vec::<u8>::new(), &data_seg)
             .with_global_addrs(global_addrs);
         let host =
             make_dynamic_host(state, js_init, js_dispatch).map_err(|e| JsValue::from_str(&e))?;
 
+        Self::start(verified, host)
+    }
+
+    fn start(
+        verified: execution_tape::verifier::VerifiedProgram,
+        host: DynamicCHost<io::Empty, Vec<u8>>,
+    ) -> Result<Self, JsValue> {
+        let program = Arc::new(verified);
+        let entry = find_entry_func(program.program());
         // Generous per-turn limits so interactive games run smoothly across frames
         let limits = Limits {
             fuel: u64::MAX / 4,
@@ -304,7 +312,7 @@ impl TapeSession {
         };
         let mut vm = Vm::new(host, limits);
         let unit = vm
-            .install(Arc::new(verified))
+            .install(Arc::clone(&program))
             .map_err(|e| JsValue::from_str(&format!("{e:?}")))?;
         let comp_id = vm
             .spawn(FuncRef::new(unit, entry), Vec::new())
@@ -312,7 +320,7 @@ impl TapeSession {
 
         Ok(Self {
             vm,
-            program: program_out,
+            program,
             saved: Some(comp_id),
             total_instrs: 0,
             value: String::new(),
@@ -473,18 +481,18 @@ impl TapeSession {
             .unwrap_or(0)
     }
 
-    /// Drive the VM for up to `max_instrs` instructions (in small chunks so
-    /// `ctx.yield_frame()` stops the slice promptly without burning the whole budget).
-    /// Returns `true` if still running, `false` once finished or trapped.
+    /// Run at most `max_instrs` instructions, stopping immediately after a host
+    /// requests a frame. A zero budget only queries whether the session is live.
     pub fn step_frame(&mut self, max_instrs: u32) -> bool {
+        if max_instrs == 0 {
+            return self.saved.is_some();
+        }
         let Some(comp_id) = self.saved.take() else {
             return false;
         };
         self.vm.host_mut().state_mut().yield_requested = false;
-
-        let mut remaining = u64::from(max_instrs.max(1));
-        let chunk = 512u64;
-        let opts = TurnOptions::default();
+        let budget = u64::from(max_instrs);
+        let opts = TurnOptions::default().yield_host_calls();
         let mut turn = match self.vm.resume(comp_id, opts) {
             Ok(t) => t,
             Err(e) => {
@@ -494,26 +502,26 @@ impl TapeSession {
         };
 
         let mut trapped: Option<execution_tape::vm::TrapInfo> = None;
-        while remaining > 0 {
-            let step = remaining.min(chunk);
-            match turn.drive(step) {
-                Ok(RunStatus::Complete) => {
-                    self.total_instrs += step;
-                    break;
-                }
-                Ok(_) => {
-                    self.total_instrs += step;
-                    remaining = remaining.saturating_sub(step);
+        while turn.work().instructions < budget {
+            match turn.drive(budget - turn.work().instructions) {
+                Ok(RunStatus::AwaitingHost) => {
+                    let request = turn.pending_host_call().expect("awaiting host");
+                    if let Err(trap) = request.dispatch() {
+                        trapped = Some(trap);
+                        break;
+                    }
                     if turn.host().state().yield_requested {
                         break;
                     }
                 }
+                Ok(_) => break,
                 Err(trap) => {
                     trapped = Some(trap);
                     break;
                 }
             }
         }
+        self.total_instrs = self.total_instrs.saturating_add(turn.work().instructions);
 
         if let Some(trap) = trapped {
             if matches!(trap.trap, Trap::TrapCode(tiny_c::compiler::TRAP_EXIT)) {
@@ -576,7 +584,7 @@ impl TapeSession {
 
     #[wasm_bindgen(getter)]
     pub fn disasm(&self) -> String {
-        format!("{}", disassemble(&self.program))
+        format!("{}", disassemble(self.program.program()))
     }
 
     #[wasm_bindgen(getter)]
@@ -612,5 +620,73 @@ impl TapeSession {
     pub fn has_framebuffer(&self) -> bool {
         let _ = TraceMask::NONE;
         self.vm.host().state().framebuffer.is_some()
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+    use execution_tape::asm::{Asm, FunctionSig, ProgramBuilder, Reg};
+    use execution_tape::host::HostSig;
+    use execution_tape::program::ValueType;
+
+    fn session(fail: bool) -> TapeSession {
+        let mut b = ProgramBuilder::new();
+        let frame = b.host_sig_for(
+            "frame",
+            HostSig {
+                args: vec![],
+                rets: vec![],
+            },
+        );
+        let main = b
+            .declare_function(FunctionSig {
+                arg_types: vec![],
+                ret_types: vec![ValueType::I64],
+            })
+            .unwrap();
+        let mut a = Asm::new();
+        a.set_register_types(vec![ValueType::Unit]);
+        let result = a.alloc_register(ValueType::I64);
+        a.host_call_sig_id(Reg::EFFECT, frame, Reg::EFFECT, &[], &[]);
+        a.const_i64(result, 42).ret(Reg::EFFECT, &[result]);
+        b.define_function(main, a).unwrap();
+        let program =
+            execution_tape::verifier::verify_program_owned(b.build(), &Default::default()).unwrap();
+        let host = DynamicCHost::new(CHostState::new(
+            io::empty(),
+            Vec::new(),
+            &extract_data_segment(program.program()),
+        ))
+        .with_external(Box::new(move |state, _, _| {
+            if fail {
+                return Err(HostError::Failed);
+            }
+            state.yield_requested = true;
+            Ok(Some(0))
+        }));
+        TapeSession::start(program, host).unwrap()
+    }
+
+    #[test]
+    fn yield_stops_at_the_request_and_counts_only_executed_instructions() {
+        let mut s = session(false);
+        assert!(s.step_frame(0));
+        assert_eq!(s.instrs(), 0);
+        assert!(s.step_frame(512));
+        assert_eq!(s.instrs(), 1);
+        assert!(s.step_frame(1));
+        assert!(!s.step_frame(512));
+        assert_eq!(s.instrs(), 3);
+        assert_eq!(s.value, "exit 42");
+    }
+
+    #[test]
+    fn failed_request_counts_once() {
+        let mut s = session(true);
+        assert!(!s.step_frame(512));
+        assert!(!s.error.is_empty());
+        assert!(!s.step_frame(512));
+        assert_eq!(s.instrs(), 1);
     }
 }

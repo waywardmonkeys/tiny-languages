@@ -1035,6 +1035,30 @@ impl<R, W> DynamicCHost<R, W> {
 }
 
 impl<R: Read + 'static, W: Write + 'static> Host for DynamicCHost<R, W> {
+    // These hot imports never call a host bundle or request a frame boundary.
+    fn is_synchronous(&self, symbol: &str, _: SigHash) -> bool {
+        matches!(
+            symbol,
+            SYM_LOAD8S
+                | SYM_LOAD8U
+                | SYM_LOAD16S
+                | SYM_LOAD16U
+                | SYM_LOAD32S
+                | SYM_LOAD32U
+                | SYM_LOAD64
+                | SYM_STORE8
+                | SYM_STORE16
+                | SYM_STORE32
+                | SYM_STORE64
+                | SYM_LOAD16BE
+                | SYM_LOAD32BE
+                | SYM_STORE16BE
+                | SYM_STORE32BE
+                | SYM_FRAME_PUSH
+                | SYM_FRAME_POP
+        )
+    }
+
     fn call(
         &mut self,
         symbol: &str,

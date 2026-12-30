@@ -24,8 +24,8 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "execution_tape"
-version = "0.1.0"
-source = "git+https://github.com/forest-rs/execution?rev=8018842#80188424c2754d97b5bd871f33c7c8817e076864"
+version = "0.2.0"
+source = "git+https://github.com/forest-rs/execution?rev=eb7dbd44a69e5a3b05297be2b5b10b0b666959bd#eb7dbd44a69e5a3b05297be2b5b10b0b666959bd"
 dependencies = [
  "libm",
 ]
@@ -206,6 +206,7 @@ dependencies = [
  "tiny_forth",
  "tiny_lisp",
  "tiny_logo",
+ "tiny_m68k",
  "tiny_scheme",
  "wasm-bindgen",
 ]
