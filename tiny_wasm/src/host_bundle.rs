@@ -4,7 +4,7 @@
 
 use execution_tape::disasm::disassemble;
 use execution_tape::host::HostError;
-use execution_tape::program::Program;
+use execution_tape::module::Module;
 use execution_tape::trace::TraceMask;
 use execution_tape::value::{FuncRef, Value};
 use execution_tape::vm::{ComputationId, Limits, RunStatus, Trap, TurnOptions, TurnOutcome, Vm};
@@ -262,7 +262,7 @@ pub fn make_dynamic_host(
 #[wasm_bindgen]
 pub struct TapeSession {
     vm: Vm<DynamicCHost<io::Empty, Vec<u8>>>,
-    program: Program,
+    program: Module,
     saved: Option<ComputationId>,
     total_instrs: u64,
     value: String,
@@ -279,14 +279,14 @@ impl TapeSession {
         js_init: Option<js_sys::Function>,
         js_dispatch: Option<js_sys::Function>,
     ) -> Result<Self, JsValue> {
-        let program = Program::decode(bytes)
+        let program = Module::decode(bytes)
             .map_err(|e| JsValue::from_str(&format!("tape decode error: {e:?}")))?;
-        let verified = execution_tape::verifier::verify_program_owned(
+        let verified = execution_tape::verifier::verify_module_owned(
             program,
             &execution_tape::verifier::VerifyConfig::default(),
         )
         .map_err(|e| JsValue::from_str(&format!("tape verification failed: {e:?}")))?;
-        let program_out = verified.program().clone();
+        let program_out = verified.module().clone();
         let entry = find_entry_func(&program_out);
         let data_seg = extract_data_segment(&program_out);
         let global_addrs = extract_global_addrs(&program_out);

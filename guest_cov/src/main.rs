@@ -5,10 +5,10 @@
 //! tape's verified `SourceMap`, and writing a JSON coverage summary + per-line
 //! hit counts to `coverage/guest-coverage.json`.
 
-use execution_tape::program::{Pc, Program};
+use execution_tape::module::{Module, Pc};
 use execution_tape::source::SourceMap;
 use execution_tape::trace::{CodeLocation, SpanId, TraceLocation, TraceMask, TraceSink};
-use execution_tape::verifier::VerifiedProgram;
+use execution_tape::verifier::VerifiedModule;
 use execution_tape::vm::Limits;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Cursor};
@@ -26,7 +26,7 @@ impl TraceSink for PcHitSink {
 
     fn instr(
         &mut self,
-        _program: &Program,
+        _program: &Module,
         location: TraceLocation,
         _next_pc: Pc,
         _span_id: Option<SpanId>,
@@ -49,11 +49,11 @@ fn collect_line_coverage(
     language: &'static str,
     rel_path: &str,
     source: &str,
-    verified: &VerifiedProgram,
+    verified: &VerifiedModule,
     source_map: &SourceMap,
     sink: &PcHitSink,
 ) -> Result<GuestFileReport, Box<dyn std::error::Error>> {
-    let bound = source_map.bind(verified.program())?;
+    let bound = source_map.bind(verified.module())?;
     let mut executable_lines: BTreeSet<usize> = BTreeSet::new();
     let mut line_hits: BTreeMap<usize, u64> = BTreeMap::new();
 
@@ -521,7 +521,7 @@ fn trace_scheme_r7rs(root: &Path) -> Result<GuestFileReport, Box<dyn std::error:
         )
         .map_err(|e| format!("R7RS [{title}] trap: {e:?}"))?;
 
-        let bound = compiled.source_map.bind(compiled.verified.program())?;
+        let bound = compiled.source_map.bind(compiled.verified.module())?;
         for function in compiled.verified.functions() {
             let fid = function.id();
             let mut active_line: Option<usize> = None;

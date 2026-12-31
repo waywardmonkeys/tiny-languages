@@ -24,14 +24,14 @@
 //!   `symbol->string`, `string->symbol`, `apply`, `display`, `write`, `newline`).
 
 use crate::ast::{Datum, DatumKind};
-use execution_tape::asm::{Asm, FunctionSig, ProgramBuilder, Reg};
+use execution_tape::asm::{Asm, FunctionSig, ModuleBuilder, Reg};
 use execution_tape::host::HostSig;
 use execution_tape::host_binding::HostImport;
-use execution_tape::program::{HostSigId, Pc, Program, ValueType};
+use execution_tape::module::{HostSigId, Module, Pc, ValueType};
 use execution_tape::source::{SourceDocument, SourceId, SourceLimits, SourceMap, SourceMapping};
 use execution_tape::trace::CodeLocation;
 use execution_tape::value::FuncId;
-use execution_tape::verifier::VerifiedProgram;
+use execution_tape::verifier::VerifiedModule;
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
@@ -104,8 +104,8 @@ impl std::error::Error for CompileError {}
 
 /// A compiled and statically verified R7RS-small Scheme tape + its exact source map.
 pub struct CompiledScheme {
-    pub program: Program,
-    pub verified: VerifiedProgram,
+    pub program: Module,
+    pub verified: VerifiedModule,
     pub source_map: SourceMap,
 }
 
@@ -1653,17 +1653,17 @@ fn lambda_signature() -> FunctionSig {
 }
 
 struct ModuleCompiler {
-    builder: ProgramBuilder,
+    builder: ModuleBuilder,
     imports: HostImports,
     all_mappings: Vec<(FuncId, Pc, Range<usize>)>,
     apply_fid: FuncId,
-    interned_strings: HashMap<String, execution_tape::program::ConstId>,
+    interned_strings: HashMap<String, execution_tape::module::ConstId>,
 }
 
 impl ModuleCompiler {
     fn new(name: &str) -> Self {
-        let mut builder = ProgramBuilder::new();
-        builder.set_program_name(name);
+        let mut builder = ModuleBuilder::new();
+        builder.set_module_name(name);
         let imports = declare_imports(&mut builder);
         // Reserve the dispatcher before lowering expressions. Unquotes can emit lambdas.
         let apply_fid = builder
@@ -1678,7 +1678,7 @@ impl ModuleCompiler {
         }
     }
 
-    fn const_str(&mut self, s: &str) -> execution_tape::program::ConstId {
+    fn const_str(&mut self, s: &str) -> execution_tape::module::ConstId {
         if let Some(&cid) = self.interned_strings.get(s) {
             return cid;
         }
@@ -2571,7 +2571,7 @@ fn note_span(ranges: &mut SpanMappings, pc: Pc, range: &Range<usize>) {
     ranges.push((pc, range.clone()));
 }
 
-fn declare_imports(builder: &mut ProgramBuilder) -> HostImports {
+fn declare_imports(builder: &mut ModuleBuilder) -> HostImports {
     HostImports {
         intern: builder.host_sig_for(
             SYM_INTERN,
@@ -2992,7 +2992,7 @@ pub fn compile_program(
         .builder
         .build_verified()
         .expect("compiler emits valid execution_tape bytecode");
-    let program = verified.program().clone();
+    let program = verified.module().clone();
     let mappings = mc
         .all_mappings
         .into_iter()

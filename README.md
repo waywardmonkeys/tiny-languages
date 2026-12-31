@@ -23,6 +23,12 @@ BASIC reuses one generated parser for the numbered lines in a program.
 Its REPL uses the runtime grammar for unnumbered statements. Each language
 also exposes `parser::compiled_grammar()` for inspection and dialects.
 
+## Tape compatibility
+
+This workspace uses [`execution_tape` 0.3](https://docs.rs/execution_tape/0.3.0/execution_tape/)
+and wire format 0.7. Rebuild older `.tape` files and their source maps together.
+Rebuild the browser runtime with `make wasm` before loading the new tapes.
+
 ## Running
 
 ```sh

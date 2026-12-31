@@ -24,8 +24,9 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "execution_tape"
-version = "0.1.0"
-source = "git+https://github.com/forest-rs/execution?rev=8018842#80188424c2754d97b5bd871f33c7c8817e076864"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a544037571b5cf60ada43f57827749ee328dd887c246b8521ca8b75b44c1dd47"
 dependencies = [
  "libm",
 ]

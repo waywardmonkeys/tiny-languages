@@ -15,7 +15,7 @@ use crate::compiler::{
 };
 use execution_tape::host::{Host, HostContext, HostError, HostSig, SigHash, ValueRef};
 use execution_tape::host_binding::HostFunctions;
-use execution_tape::program::{ConstId, Program, ValueType};
+use execution_tape::module::{ConstId, Module, ValueType};
 use execution_tape::trace::TraceMask;
 use execution_tape::value::{FuncId, FuncRef, Value};
 use execution_tape::vm::{Limits, Trap, TrapInfo, Vm};
@@ -863,9 +863,9 @@ pub fn build_host_functions<R: Read + 'static, W: Write + 'static>()
 }
 
 /// Extract the embedded static data segment (`b"TINYC\0\0\0"` + bytes) from a
-/// decoded `execution_tape::program::Program`, or return an 8-byte NULL guard
+/// decoded `execution_tape::module::Module`, or return an 8-byte NULL guard
 /// if the tape has no embedded static data.
-pub fn extract_data_segment(program: &Program) -> DataSegment {
+pub fn extract_data_segment(program: &Module) -> DataSegment {
     for idx in 0..program.const_pool.len() {
         if let Ok(bytes) = program.const_bytes(ConstId(idx as u32))
             && let Some(rest) = bytes.strip_prefix(b"TINYC\0\0\0")
@@ -881,8 +881,8 @@ pub fn extract_data_segment(program: &Program) -> DataSegment {
 }
 
 /// Extract the embedded `TINYCSYM` global symbol table (`name -> addr`) from a
-/// decoded `execution_tape::program::Program`.
-pub fn extract_global_addrs(program: &Program) -> HashMap<String, i64> {
+/// decoded `execution_tape::module::Module`.
+pub fn extract_global_addrs(program: &Module) -> HashMap<String, i64> {
     let mut map = HashMap::new();
     for idx in 0..program.const_pool.len() {
         if let Ok(bytes) = program.const_bytes(ConstId(idx as u32))
@@ -920,7 +920,7 @@ pub fn extract_global_addrs(program: &Program) -> HashMap<String, i64> {
 }
 
 /// Find the entry `FuncId` for a decoded C89 tape (`main` if named, else `FuncId(0)`).
-pub fn find_entry_func(program: &Program) -> FuncId {
+pub fn find_entry_func(program: &Module) -> FuncId {
     for idx in 0..program.functions.len() {
         let fid = FuncId(idx as u32);
         if program.function_name(fid) == Some("main") {

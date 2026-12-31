@@ -50,7 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let parsed = parse_program(&source)?;
         let (compiled, entry) = compile_program(label, &source, &parsed)?;
         if let Some(out_path) = emit_tape {
-            let bytes = compiled.program.encode();
+            let bytes = compiled.verified.encode();
             std::fs::write(&out_path, &bytes)?;
             eprintln!(
                 "Wrote {} ({} bytes, {} functions, {} external imports)",

@@ -19,12 +19,12 @@
 use crate::ast::{
     BasicProgram, BinOp, Expr, ExprKind, InputItem, LValue, Line, PrintElem, RelOp, Stmt,
 };
-use execution_tape::asm::{Asm, FunctionSig, Label, ProgramBuilder, Reg};
+use execution_tape::asm::{Asm, FunctionSig, Label, ModuleBuilder, Reg};
 use execution_tape::host::HostSig;
-use execution_tape::program::{HostSigId, Pc, Program, ValueType};
+use execution_tape::module::{HostSigId, Module, Pc, ValueType};
 use execution_tape::source::{SourceDocument, SourceId, SourceLimits, SourceMap, SourceMapping};
 use execution_tape::trace::CodeLocation;
-use execution_tape::verifier::VerifiedProgram;
+use execution_tape::verifier::VerifiedModule;
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
@@ -79,8 +79,8 @@ impl std::error::Error for CompileError {}
 
 /// A compiled and statically verified Tiny BASIC tape + its exact source map.
 pub struct CompiledBasic {
-    pub program: Program,
-    pub verified: VerifiedProgram,
+    pub program: Module,
+    pub verified: VerifiedModule,
     pub source_map: SourceMap,
 }
 
@@ -102,7 +102,7 @@ struct HostImports {
 }
 
 struct Compiler {
-    builder: ProgramBuilder,
+    builder: ModuleBuilder,
     imports: HostImports,
     asm: Asm,
     /// Map of BASIC line number -> Label in `asm`.
@@ -130,8 +130,8 @@ struct Compiler {
 
 impl Compiler {
     fn new(name: &str, program: &BasicProgram) -> Result<Self, CompileError> {
-        let mut builder = ProgramBuilder::new();
-        builder.set_program_name(name);
+        let mut builder = ModuleBuilder::new();
+        builder.set_module_name(name);
 
         let imports = HostImports {
             print_str: builder.host_sig_for(
@@ -909,7 +909,7 @@ impl Compiler {
             .builder
             .build_verified()
             .expect("compiler emits valid execution_tape bytecode");
-        let program = verified.program().clone();
+        let program = verified.module().clone();
         let mappings = self
             .ranges
             .into_iter()

@@ -23,13 +23,13 @@ use crate::ast::{
     AssignOp, BaseType, BinOp, Block, BlockItem, CProgram, Expr, ExprKind, ExternalDecl, FuncDef,
     Initializer, Stmt, StmtKind, SwitchClause, TypeSpec, UnaryOp, VarDecl,
 };
-use execution_tape::asm::{Asm, FunctionSig, Label, ProgramBuilder, Reg};
+use execution_tape::asm::{Asm, FunctionSig, Label, ModuleBuilder, Reg};
 use execution_tape::host::HostSig;
-use execution_tape::program::{HostSigId, Pc, Program, ValueType};
+use execution_tape::module::{HostSigId, Module, Pc, ValueType};
 use execution_tape::source::{SourceDocument, SourceId, SourceLimits, SourceMap, SourceMapping};
 use execution_tape::trace::CodeLocation;
 use execution_tape::value::FuncId;
-use execution_tape::verifier::VerifiedProgram;
+use execution_tape::verifier::VerifiedModule;
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
@@ -115,8 +115,8 @@ pub struct ExternalImport {
 
 /// A compiled and statically verified ANSI C89 tape + source map + static data.
 pub struct CompiledC {
-    pub program: Program,
-    pub verified: VerifiedProgram,
+    pub program: Module,
+    pub verified: VerifiedModule,
     pub source_map: SourceMap,
     pub data_segment: DataSegment,
     /// External/undefined C functions lowered to `host_call` imports.
@@ -550,9 +550,9 @@ pub fn compile_program(
         });
     }
 
-    // Build ProgramBuilder and register Host ABI imports.
-    let mut builder = ProgramBuilder::new();
-    builder.set_program_name(&name);
+    // Build ModuleBuilder and register Host ABI imports.
+    let mut builder = ModuleBuilder::new();
+    builder.set_module_name(&name);
     let imports = register_host_imports(&mut builder);
 
     // Declare all user C functions first so mutual recursion works cleanly.
@@ -628,7 +628,7 @@ pub fn compile_program(
         message: format!("execution_tape verification failed: {e}"),
         range: None,
     })?;
-    let program_out = verified.program().clone();
+    let program_out = verified.module().clone();
     let mappings = all_mappings
         .into_iter()
         .map(|(func, pc, range)| SourceMapping {
@@ -749,7 +749,7 @@ fn eval_static_expr(
     types.eval_const_expr(expr)
 }
 
-fn register_host_imports(builder: &mut ProgramBuilder) -> HostImports {
+fn register_host_imports(builder: &mut ModuleBuilder) -> HostImports {
     let i1_to_i1 = || HostSig {
         args: vec![ValueType::I64],
         rets: vec![ValueType::I64],
@@ -907,7 +907,7 @@ struct FnEmitter<'a> {
     globals: &'a HashMap<String, GlobalInfo>,
     funcs: &'a HashMap<String, FuncInfo>,
     static_data: &'a mut StaticDataBuilder,
-    builder: &'a mut ProgramBuilder,
+    builder: &'a mut ModuleBuilder,
     external_map: &'a mut HashMap<(String, usize), HostSigId>,
     external_imports: &'a mut Vec<ExternalImport>,
     imports: HostImports,
@@ -2266,7 +2266,7 @@ fn emit_function(
     globals: &HashMap<String, GlobalInfo>,
     funcs: &HashMap<String, FuncInfo>,
     static_data: &mut StaticDataBuilder,
-    builder: &mut ProgramBuilder,
+    builder: &mut ModuleBuilder,
     external_map: &mut HashMap<(String, usize), HostSigId>,
     external_imports: &mut Vec<ExternalImport>,
     imports: HostImports,

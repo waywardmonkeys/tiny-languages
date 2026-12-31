@@ -3,7 +3,7 @@
 //! `tiny_scheme`, `tiny_logo`) running on `execution_tape`.
 
 use execution_tape::disasm::disassemble;
-use execution_tape::program::{Pc, Program};
+use execution_tape::module::{Module, Pc};
 use execution_tape::trace::{SpanId, TraceLocation, TraceMask, TraceSink};
 use execution_tape::vm::Limits;
 use std::collections::{BTreeMap, HashMap};
@@ -27,7 +27,7 @@ struct InstrCounter {
 impl TraceSink for InstrCounter {
     fn instr(
         &mut self,
-        _program: &Program,
+        _program: &Module,
         loc: TraceLocation,
         _next_pc: Pc,
         _span_id: Option<SpanId>,
@@ -41,7 +41,7 @@ impl TraceSink for InstrCounter {
 impl InstrCounter {
     /// Render `disassemble(program)` annotated with `×N` execution hit counts on
     /// every executed PC!
-    fn annotate_disasm(&self, program: &Program) -> String {
+    fn annotate_disasm(&self, program: &Module) -> String {
         let raw = format!("{}", disassemble(program));
         let mut out = String::with_capacity(raw.len() + 256);
         let mut cur_func: Option<u32> = None;
@@ -335,7 +335,7 @@ impl Repl {
     }
 }
 
-/// Decode, verify, and execute a standalone `.tape` (`execution_tape::Program`) binary
+/// Decode, verify, and execute a standalone `.tape` (`execution_tape::module::Module`) binary
 /// against the dynamic late-binding C host! Returns stdout, disassembly with hit counts,
 /// instruction count, and any runtime trap (such as `HostCallFailed` on an unbound external).
 #[wasm_bindgen]
@@ -351,18 +351,18 @@ pub fn run_tape_with_host(
     js_init: Option<js_sys::Function>,
     js_dispatch: Option<js_sys::Function>,
 ) -> EvalOutcome {
-    let program = match Program::decode(bytes) {
+    let program = match Module::decode(bytes) {
         Ok(p) => p,
         Err(e) => return EvalOutcome::err(format!("tape decode error: {e:?}")),
     };
-    let verified = match execution_tape::verifier::verify_program_owned(
+    let verified = match execution_tape::verifier::verify_module_owned(
         program,
         &execution_tape::verifier::VerifyConfig::default(),
     ) {
         Ok(v) => v,
         Err(e) => return EvalOutcome::err(format!("tape verification failed: {e:?}")),
     };
-    let program_out = verified.program().clone();
+    let program_out = verified.module().clone();
     let entry = tiny_c::runtime::find_entry_func(&program_out);
     let data_seg = tiny_c::runtime::extract_data_segment(&program_out);
     let global_addrs = tiny_c::runtime::extract_global_addrs(&program_out);
@@ -444,14 +444,14 @@ pub fn run_tape_with_host(
 /// Decode & verify a `.tape` binary and return a short summary (`"N functions · M host imports"`).
 #[wasm_bindgen]
 pub fn inspect_tape_summary(bytes: &[u8]) -> Result<String, JsValue> {
-    let program = Program::decode(bytes)
+    let program = Module::decode(bytes)
         .map_err(|e| JsValue::from_str(&format!("tape decode error: {e:?}")))?;
-    let verified = execution_tape::verifier::verify_program_owned(
+    let verified = execution_tape::verifier::verify_module_owned(
         program,
         &execution_tape::verifier::VerifyConfig::default(),
     )
     .map_err(|e| JsValue::from_str(&format!("tape verification failed: {e:?}")))?;
-    let p = verified.program();
+    let p = verified.module();
     let entry = tiny_c::runtime::find_entry_func(p);
     let entry_name = p.function_name(entry).unwrap_or("f0");
     Ok(format!(
@@ -1174,7 +1174,7 @@ int main(void) {
 "#;
         let parsed = tiny_c::parser::parse_program(src).unwrap();
         let (compiled, _) = tiny_c::compiler::compile_program("wave.c", src, &parsed).unwrap();
-        let bytes = compiled.program.encode();
+        let bytes = compiled.verified.encode();
 
         let out = run_tape(&bytes);
         assert!(!out.ok());

@@ -19,13 +19,13 @@
 //!   `ZEROP`, `LESSP`/`<`, `GREATERP`/`>`, `ADD1`, `SUB1`, `PRINT`, `TERPRI`.
 
 use crate::ast::{SExpr, SExprKind};
-use execution_tape::asm::{Asm, FunctionSig, ProgramBuilder, Reg};
+use execution_tape::asm::{Asm, FunctionSig, ModuleBuilder, Reg};
 use execution_tape::host::HostSig;
-use execution_tape::program::{HostSigId, Pc, Program, ValueType};
+use execution_tape::module::{HostSigId, Module, Pc, ValueType};
 use execution_tape::source::{SourceDocument, SourceId, SourceLimits, SourceMap, SourceMapping};
 use execution_tape::trace::CodeLocation;
 use execution_tape::value::FuncId;
-use execution_tape::verifier::VerifiedProgram;
+use execution_tape::verifier::VerifiedModule;
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
@@ -82,8 +82,8 @@ impl std::error::Error for CompileError {}
 
 /// A compiled and statically verified LISP 1.5 tape + its exact source map.
 pub struct CompiledLisp {
-    pub program: Program,
-    pub verified: VerifiedProgram,
+    pub program: Module,
+    pub verified: VerifiedModule,
     pub source_map: SourceMap,
 }
 
@@ -184,7 +184,7 @@ pub(crate) fn builtin_prim_id(name: &str) -> Option<i64> {
 
 /// Shared compiler state accumulating compiled `LAMBDA` functions before `main` and `apply`.
 struct ModuleCompiler {
-    builder: ProgramBuilder,
+    builder: ModuleBuilder,
     imports: HostImports,
     /// Compiled lambda `FuncId`s + names (indexed `0..N`), built before `apply` & `main`.
     lambda_funcs: Vec<FuncId>,
@@ -193,13 +193,13 @@ struct ModuleCompiler {
     /// The shared dynamic dispatcher immediately follows the lambda bodies.
     apply_fid: FuncId,
     /// Pending lambdas to compile after we know their FuncIds (actually compiled eagerly!).
-    interned_names: HashMap<String, execution_tape::program::ConstId>,
+    interned_names: HashMap<String, execution_tape::module::ConstId>,
 }
 
 impl ModuleCompiler {
     fn new(name: &str) -> Self {
-        let mut builder = ProgramBuilder::new();
-        builder.set_program_name(name);
+        let mut builder = ModuleBuilder::new();
+        builder.set_module_name(name);
         let imports = declare_imports(&mut builder);
         Self {
             builder,
@@ -211,7 +211,7 @@ impl ModuleCompiler {
         }
     }
 
-    fn const_str(&mut self, s: &str) -> execution_tape::program::ConstId {
+    fn const_str(&mut self, s: &str) -> execution_tape::module::ConstId {
         if let Some(&cid) = self.interned_names.get(s) {
             return cid;
         }
@@ -1181,7 +1181,7 @@ fn count_lambdas(expr: &SExpr) -> u32 {
     }
 }
 
-fn declare_imports(builder: &mut ProgramBuilder) -> HostImports {
+fn declare_imports(builder: &mut ModuleBuilder) -> HostImports {
     HostImports {
         intern: builder.host_sig_for(
             SYM_INTERN,
@@ -1360,7 +1360,7 @@ pub fn compile_program(
         .builder
         .build_verified()
         .expect("compiler emits valid execution_tape bytecode");
-    let program = verified.program().clone();
+    let program = verified.module().clone();
     let mappings = mc
         .all_mappings
         .into_iter()

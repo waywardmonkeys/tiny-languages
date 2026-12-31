@@ -15,13 +15,13 @@
 //!   SSA instructions!
 
 use crate::ast::{ForthProgram, Node, NodeKind, TopItem};
-use execution_tape::asm::{Asm, FunctionSig, Label, ProgramBuilder, Reg};
+use execution_tape::asm::{Asm, FunctionSig, Label, ModuleBuilder, Reg};
 use execution_tape::host::HostSig;
-use execution_tape::program::{HostSigId, Pc, Program, ValueType};
+use execution_tape::module::{HostSigId, Module, Pc, ValueType};
 use execution_tape::source::{SourceDocument, SourceId, SourceLimits, SourceMap, SourceMapping};
 use execution_tape::trace::CodeLocation;
 use execution_tape::value::FuncId;
-use execution_tape::verifier::VerifiedProgram;
+use execution_tape::verifier::VerifiedModule;
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
@@ -132,8 +132,8 @@ impl std::error::Error for CompileError {}
 
 /// A compiled and statically verified Forth tape + its exact source map.
 pub struct CompiledForth {
-    pub program: Program,
-    pub verified: VerifiedProgram,
+    pub program: Module,
+    pub verified: VerifiedModule,
     pub source_map: SourceMap,
 }
 
@@ -225,7 +225,7 @@ enum WordEntry {
 }
 
 struct FunctionEmitter<'a> {
-    builder: &'a mut ProgramBuilder,
+    builder: &'a mut ModuleBuilder,
     imports: HostImports,
     asm: Asm,
     current_func: Option<FuncId>,
@@ -244,7 +244,7 @@ struct FunctionEmitter<'a> {
 
 impl<'a> FunctionEmitter<'a> {
     fn new(
-        builder: &'a mut ProgramBuilder,
+        builder: &'a mut ModuleBuilder,
         imports: HostImports,
         current_func: Option<FuncId>,
         execute_fid: FuncId,
@@ -1143,7 +1143,7 @@ impl<'a> FunctionEmitter<'a> {
     }
 }
 
-fn declare_imports(builder: &mut ProgramBuilder) -> HostImports {
+fn declare_imports(builder: &mut ModuleBuilder) -> HostImports {
     let void_sig = || HostSig {
         args: vec![],
         rets: vec![],
@@ -1283,8 +1283,8 @@ pub fn compile_program(
     let name = name.into();
     let source = source.into();
 
-    let mut builder = ProgramBuilder::new();
-    builder.set_program_name(&name);
+    let mut builder = ModuleBuilder::new();
+    builder.set_module_name(&name);
     let imports = declare_imports(&mut builder);
 
     let num_colons: u32 = program
@@ -1535,7 +1535,7 @@ pub fn compile_program(
     let verified = builder
         .build_verified()
         .expect("compiler emits valid execution_tape bytecode");
-    let program_out = verified.program().clone();
+    let program_out = verified.module().clone();
     let mappings = all_mappings
         .into_iter()
         .map(|(func, pc, range)| SourceMapping {

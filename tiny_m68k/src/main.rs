@@ -172,7 +172,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let translated = translate_image(&image).map_err(|e| format!("translate error: {e}"))?;
 
     if let Some(out) = emit_tape {
-        let bytes = translated.program.encode();
+        let bytes = translated.verified.encode();
         fs::write(&out, &bytes)?;
         println!(
             "Wrote {} ({} B, {} 68K insns -> {} tape funcs, {} Mac A-line traps)",
@@ -195,8 +195,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         use tiny_c::runtime::{CHostState, DynamicCHost, extract_data_segment, find_entry_func};
 
         let verified = Arc::new(translated.verified);
-        let data = extract_data_segment(verified.program());
-        let entry = find_entry_func(verified.program());
+        let data = extract_data_segment(verified.module());
+        let entry = find_entry_func(verified.module());
         let state = CHostState::new(io::empty(), io::stdout(), &data);
         let mut trap_log: Vec<String> = Vec::new();
         let host = DynamicCHost::new(state).with_external(Box::new(move |_st, sym, args| {

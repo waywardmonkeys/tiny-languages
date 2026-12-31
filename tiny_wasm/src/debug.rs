@@ -8,7 +8,7 @@
 use execution_tape::disasm::disassemble;
 use execution_tape::host::ValueRef;
 use execution_tape::host_binding::BoundHost;
-use execution_tape::program::{Pc, Program};
+use execution_tape::module::{Module, Pc};
 use execution_tape::source::SourceMap;
 use execution_tape::trace::{CodeLocation, SpanId, TraceLocation, TraceMask, TraceSink};
 use execution_tape::value::{FuncId, FuncRef, Value};
@@ -32,7 +32,7 @@ struct DebugTrace {
 impl TraceSink for DebugTrace {
     fn instr(
         &mut self,
-        _program: &Program,
+        _program: &Module,
         loc: TraceLocation,
         _next_pc: Pc,
         _span_id: Option<SpanId>,
@@ -175,7 +175,7 @@ impl DebugSnapshot {
 #[wasm_bindgen]
 pub struct DebugSession {
     vm: DebugVm,
-    program: Program,
+    program: Module,
     source_lines: HashMap<(u32, u32), u32>,
     saved: Option<ComputationId>,
     breakpoints: HashSet<(u32, u32)>,
@@ -420,13 +420,13 @@ impl DebugSession {
         js_init: Option<js_sys::Function>,
         js_dispatch: Option<js_sys::Function>,
     ) -> Result<Self, String> {
-        let program = Program::decode(bytes).map_err(|e| format!("tape decode error: {e:?}"))?;
-        let verified = execution_tape::verifier::verify_program_owned(
+        let program = Module::decode(bytes).map_err(|e| format!("tape decode error: {e:?}"))?;
+        let verified = execution_tape::verifier::verify_module_owned(
             program,
             &execution_tape::verifier::VerifyConfig::default(),
         )
         .map_err(|e| format!("tape verification failed: {e:?}"))?;
-        let program_out = verified.program().clone();
+        let program_out = verified.module().clone();
         let entry = tiny_c::runtime::find_entry_func(&program_out);
         let data_seg = tiny_c::runtime::extract_data_segment(&program_out);
 
@@ -470,7 +470,7 @@ impl DebugSession {
             ..Limits::default()
         };
 
-        let (vm, program, source_map, comp_id): (DebugVm, Program, SourceMap, ComputationId) =
+        let (vm, program, source_map, comp_id): (DebugVm, Module, SourceMap, ComputationId) =
             match lang {
                 Language::Basic => {
                     let parsed =
@@ -1014,7 +1014,7 @@ fn drive_until_bp<H: execution_tape::host::Host>(
 fn inspect_vm<H: execution_tape::host::Host>(
     vm: &Vm<H>,
     id: ComputationId,
-    program: &Program,
+    program: &Module,
 ) -> (i32, i32, String, String) {
     let Ok(mut insp) = vm.inspect(id) else {
         return (-1, -1, String::new(), String::new());

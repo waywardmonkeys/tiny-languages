@@ -24,15 +24,15 @@ fn run_m68k_bytes(code: &[u8]) -> Result<i64, Trap> {
     };
     let tr = translate_image(&img).expect("translate succeeds");
     // Round-trip encode/decode the binary .tape just like the web UI!
-    let encoded = tr.program.encode();
-    let decoded = execution_tape::program::Program::decode(&encoded).expect("decode tape");
-    let verified = execution_tape::verifier::verify_program_owned(
+    let encoded = tr.verified.encode();
+    let decoded = execution_tape::module::Module::decode(&encoded).expect("decode tape");
+    let verified = execution_tape::verifier::verify_module_owned(
         decoded,
         &execution_tape::verifier::VerifyConfig::default(),
     )
     .expect("verify tape");
-    let data = extract_data_segment(verified.program());
-    let entry = find_entry_func(verified.program());
+    let data = extract_data_segment(verified.module());
+    let entry = find_entry_func(verified.module());
     let state = CHostState::new(io::empty(), Vec::<u8>::new(), &data);
     let mut vm = execution_tape::vm::Vm::new(DynamicCHost::new(state), Limits::default());
     let unit = vm.install(Arc::new(verified)).expect("install");

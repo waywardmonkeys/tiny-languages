@@ -28,11 +28,11 @@
 
 use crate::decoder::{AluOp, BitOp, Cond, DecodedInsn, Ea, InsnKind, ShiftKind, Size, decode_insn};
 pub use crate::traps::mac_trap_name;
-use execution_tape::asm::{Asm, FunctionSig, Label, ProgramBuilder, Reg};
+use execution_tape::asm::{Asm, FunctionSig, Label, ModuleBuilder, Reg};
 use execution_tape::host::HostSig;
-use execution_tape::program::{HostSigId, Program, ValueType};
+use execution_tape::module::{HostSigId, Module, ValueType};
 use execution_tape::value::FuncId;
-use execution_tape::verifier::VerifiedProgram;
+use execution_tape::verifier::VerifiedModule;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use tiny_c::compiler::{SYM_LOAD8U, SYM_LOAD32U, SYM_STORE8, SYM_STORE32};
 
@@ -81,8 +81,8 @@ pub struct Mac68kImage {
 /// Output of direct 68K -> `execution_tape` translation.
 #[derive(Debug)]
 pub struct TranslatedM68k {
-    pub program: Program,
-    pub verified: VerifiedProgram,
+    pub program: Module,
+    pub verified: VerifiedModule,
     pub entry_func: FuncId,
     pub translated_insns: usize,
     pub translated_funcs: usize,
@@ -787,8 +787,8 @@ pub fn translate_image(image: &Mac68kImage) -> Result<TranslatedM68k, String> {
     //      `(SP)` in place!), `JSR (A2)`, `JMP (A0)` switch dispatch, and tail-calls work 100%
     //      faithfully without any decompiler guesswork!
     //   3. Zero stack-depth mismatch and compact verified bytecode!
-    let mut builder = ProgramBuilder::new();
-    builder.set_program_name(&image.name);
+    let mut builder = ModuleBuilder::new();
+    builder.set_module_name(&image.name);
 
     let i1_i1 = HostSig {
         args: vec![ValueType::I64],
@@ -1021,7 +1021,7 @@ pub fn translate_image(image: &Mac68kImage) -> Result<TranslatedM68k, String> {
     let verified = builder
         .build_verified()
         .map_err(|e| format!("execution_tape verification failed: {e}"))?;
-    let program = verified.program().clone();
+    let program = verified.module().clone();
 
     Ok(TranslatedM68k {
         program,
@@ -1197,7 +1197,7 @@ struct SegEmitter<'a> {
     labels: HashMap<u32, Label>,
     exit_lbl: Label,
     mem: MemImports,
-    builder: &'a mut ProgramBuilder,
+    builder: &'a mut ModuleBuilder,
     trap_sigs: &'a mut HashMap<u16, (String, HostSigId)>,
     external_traps: &'a mut BTreeSet<String>,
     r_zero: Reg,
@@ -3030,7 +3030,7 @@ fn emit_chunk_fn(
     a5_addr: u32,
     jt_map: &HashMap<u32, u32>,
     mem: MemImports,
-    builder: &mut ProgramBuilder,
+    builder: &mut ModuleBuilder,
     trap_sigs: &mut HashMap<u16, (String, HostSigId)>,
     external_traps: &mut BTreeSet<String>,
 ) -> Result<Asm, String> {

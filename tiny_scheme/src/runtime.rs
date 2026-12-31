@@ -11,7 +11,7 @@ use crate::compiler::{
 use crate::num::{BigInt, BigRat, Real, SchemeNum, format_f64_r7rs, parse_number};
 use execution_tape::host::{HostContext, HostError, HostSig, ValueRef};
 use execution_tape::host_binding::HostFunctions;
-use execution_tape::program::ValueType;
+use execution_tape::module::ValueType;
 use execution_tape::trace::TraceMask;
 use execution_tape::value::{FuncId, FuncRef, Value};
 use execution_tape::vm::{Limits, TrapInfo, Vm};

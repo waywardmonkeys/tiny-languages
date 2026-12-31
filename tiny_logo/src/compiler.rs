@@ -19,13 +19,13 @@
 use crate::ast::{
     BinOp, ColorSpec, Expr, ExprKind, LogoProgram, MathOp, PrintArg, ProcDef, RelOp, Stmt, StmtKind,
 };
-use execution_tape::asm::{Asm, FunctionSig, ProgramBuilder, Reg};
+use execution_tape::asm::{Asm, FunctionSig, ModuleBuilder, Reg};
 use execution_tape::host::HostSig;
-use execution_tape::program::{HostSigId, Pc, Program, ValueType};
+use execution_tape::module::{HostSigId, Module, Pc, ValueType};
 use execution_tape::source::{SourceDocument, SourceId, SourceLimits, SourceMap, SourceMapping};
 use execution_tape::trace::CodeLocation;
 use execution_tape::value::FuncId;
-use execution_tape::verifier::VerifiedProgram;
+use execution_tape::verifier::VerifiedModule;
 use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::fmt;
@@ -86,8 +86,8 @@ impl std::error::Error for CompileError {}
 
 /// A compiled and statically verified Logo tape + its exact source map.
 pub struct CompiledLogo {
-    pub program: Program,
-    pub verified: VerifiedProgram,
+    pub program: Module,
+    pub verified: VerifiedModule,
     pub source_map: SourceMap,
 }
 
@@ -129,7 +129,7 @@ struct ProcInfo {
 }
 
 struct FunctionEmitter<'a> {
-    builder: &'a mut ProgramBuilder,
+    builder: &'a mut ModuleBuilder,
     imports: HostImports,
     procs: &'a HashMap<String, ProcInfo>,
     asm: Asm,
@@ -148,7 +148,7 @@ struct FunctionEmitter<'a> {
 
 impl<'a> FunctionEmitter<'a> {
     fn new(
-        builder: &'a mut ProgramBuilder,
+        builder: &'a mut ModuleBuilder,
         imports: HostImports,
         procs: &'a HashMap<String, ProcInfo>,
         proc_name: Option<&str>,
@@ -720,7 +720,7 @@ impl<'a> FunctionEmitter<'a> {
     }
 }
 
-fn declare_imports(builder: &mut ProgramBuilder) -> HostImports {
+fn declare_imports(builder: &mut ModuleBuilder) -> HostImports {
     let void_sig = || HostSig {
         args: vec![],
         rets: vec![],
@@ -826,8 +826,8 @@ pub fn compile_program(
     let name = name.into();
     let source = source.into();
 
-    let mut builder = ProgramBuilder::new();
-    builder.set_program_name(&name);
+    let mut builder = ModuleBuilder::new();
+    builder.set_module_name(&name);
     let imports = declare_imports(&mut builder);
 
     // Pre-register every procedure's FuncId so mutually recursive and
@@ -867,7 +867,7 @@ pub fn compile_program(
     let verified = builder
         .build_verified()
         .expect("compiler emits valid execution_tape bytecode");
-    let program_out = verified.program().clone();
+    let program_out = verified.module().clone();
     let mappings = all_mappings
         .into_iter()
         .map(|(func, pc, range)| SourceMapping {
@@ -895,7 +895,7 @@ pub fn compile_program(
 }
 
 fn compile_proc(
-    builder: &mut ProgramBuilder,
+    builder: &mut ModuleBuilder,
     imports: HostImports,
     procs: &HashMap<String, ProcInfo>,
     proc_def: &ProcDef,
